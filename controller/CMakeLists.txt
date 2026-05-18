@@ -99,6 +99,8 @@ endif()
 # into controller_core below. Add new feature subdirs the same way.
 add_subdirectory(src/log)
 add_subdirectory(src/instance)
+add_subdirectory(src/docker)
+add_subdirectory(src/db)
 
 # ---------- Library: controller_core ----------
 # Keep handlers/business logic in a library so tests can link against it
@@ -112,6 +114,8 @@ target_link_libraries(controller_core
         Drogon::Drogon
         controller_log
         controller_instance
+        controller_docker
+        controller_db
     PRIVATE
         controller_warnings
 )

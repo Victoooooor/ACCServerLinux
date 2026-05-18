@@ -94,6 +94,12 @@ if(NOT jsoncpp_FOUND)
     pkg_check_modules(JSONCPP REQUIRED IMPORTED_TARGET jsoncpp)
 endif()
 
+# ---------- Feature OBJECT libraries ----------
+# Each feature lives in its own subdir as an OBJECT library and is composed
+# into controller_core below. Add new feature subdirs the same way.
+add_subdirectory(src/log)
+add_subdirectory(src/instance)
+
 # ---------- Library: controller_core ----------
 # Keep handlers/business logic in a library so tests can link against it
 # without re-compiling main.cpp.
@@ -104,6 +110,8 @@ target_include_directories(controller_core PUBLIC src)
 target_link_libraries(controller_core
     PUBLIC
         Drogon::Drogon
+        controller_log
+        controller_instance
     PRIVATE
         controller_warnings
 )

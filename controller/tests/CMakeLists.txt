@@ -36,3 +36,7 @@ endif()
 
 include(GoogleTest)
 gtest_discover_tests(controller_tests)
+
+# Feature-specific test subdirs.
+add_subdirectory(log)
+add_subdirectory(instance)

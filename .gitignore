@@ -8,10 +8,12 @@ server/
 .wine/
 wineprefix/
 
-# Logs
+# Logs (runtime only — source dirs like controller/src/log/ are tracked)
 *.log
-log/
-logs/
+/log/
+/logs/
+**/runtime-log/
+**/runtime-logs/
 
 # Runtime / generated config
 cfg/current/

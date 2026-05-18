@@ -1,0 +1,37 @@
+# ACC server binary + runtime state — never commit
+server/
+!server/.gitkeep
+*.exe
+*.dll
+
+# Wine prefix
+.wine/
+wineprefix/
+
+# Logs
+*.log
+log/
+logs/
+
+# Runtime / generated config
+cfg/current/
+
+# Secrets
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+
+# Editor / OS
+.idea/
+.vscode/
+.DS_Store
+*.swp
+*~
+
+# Docker volumes (if bind-mounted under repo)
+volumes/
+
+# CRIU checkpoints
+checkpoints/

@@ -101,6 +101,7 @@ add_subdirectory(src/log)
 add_subdirectory(src/instance)
 add_subdirectory(src/docker)
 add_subdirectory(src/db)
+add_subdirectory(src/auth)
 
 # ---------- Library: controller_core ----------
 # Keep handlers/business logic in a library so tests can link against it
@@ -116,6 +117,7 @@ target_link_libraries(controller_core
         controller_instance
         controller_docker
         controller_db
+        controller_auth
     PRIVATE
         controller_warnings
 )

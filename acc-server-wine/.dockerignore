@@ -1,0 +1,5 @@
+# Keep the build context tiny — only the Dockerfile + entrypoint actually
+# need to ship to the daemon. Everything else here is helper/test material.
+*
+!Dockerfile
+!entrypoint.sh

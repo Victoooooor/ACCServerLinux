@@ -1,0 +1,175 @@
+# =============================================================================
+# ACC Server Linux — orchestration of the long-lived infrastructure only
+# =============================================================================
+#
+# This file brings up the *control plane*:
+#   - controller            : the C++ Drogon service (SPA + REST + WS on :8080)
+#   - docker-socket-proxy   : Tecnativa proxy that exposes a curated subset
+#                             of the Docker Engine API to the controller
+#
+# What is DELIBERATELY NOT here:
+#   - acc-server-wine containers   — the controller spawns one per ACC instance
+#                                    on demand via the Docker Engine API. They
+#                                    are short-lived relative to the controller,
+#                                    have per-instance volumes, and would not
+#                                    benefit from being declared statically.
+#   - lazytainer sidecars          — one is spawned per ACC instance container
+#                                    by the controller and torn down with it.
+#
+# In short: compose owns the boxes that always run; the controller owns the
+# boxes that come and go. See ../docs/architecture.md for the full picture.
+# =============================================================================
+
+name: acc-server-linux
+
+services:
+
+  # ---------------------------------------------------------------------------
+  # docker-socket-proxy
+  # ---------------------------------------------------------------------------
+  # Sits between the controller and /var/run/docker.sock. The controller has
+  # NO direct access to the real socket; it talks HTTP to this proxy by DNS
+  # name on the internal network. Verb allow-list below is the minimum needed
+  # for the lifecycle in docs/architecture.md (create/start/stop/pause/unpause/
+  # remove/inspect/logs/networks-ro). EXEC and BUILD are deliberately denied
+  # so a controller compromise cannot pop a shell on the host.
+  # ---------------------------------------------------------------------------
+  docker-socket-proxy:
+    image: tecnativa/docker-socket-proxy:0.3.0
+    container_name: acc-docker-socket-proxy
+    restart: unless-stopped
+    environment:
+      # Default verbs are 0 (deny). Flip only what the controller actually uses.
+      CONTAINERS: 1          # list/inspect/create/start/stop/remove/logs
+      POST: 1                # required for create/start/stop/remove/etc.
+      PAUSE: 1               # docker pause / unpause for idle instances
+      NETWORKS: 1            # read-only — controller inspects networks
+      IMAGES: 1              # list/inspect/pull acc-server-wine image
+      VOLUMES: 1              # create/inspect/remove per-instance cfg volumes
+      INFO: 1                # /info — useful for sanity checks
+      VERSION: 1             # /version
+      PING: 1                # /_ping — controller health probe of the proxy
+      # Explicitly denied (defaults to 0, listed here for documentation):
+      EXEC: 0                # no `docker exec` from controller — never
+      BUILD: 0               # no image builds via the controller
+      COMMIT: 0              # no committing running containers to images
+      CONFIGS: 0
+      SECRETS: 0
+      SERVICES: 0
+      TASKS: 0
+      SWARM: 0
+      NODES: 0
+      PLUGINS: 0
+      SYSTEM: 0
+      EVENTS: 0
+      DISTRIBUTION: 0
+      SESSION: 0
+    volumes:
+      # Read-only mount of the host docker socket. The proxy itself does not
+      # write to the socket file; it sends commands over it.
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - controller-net
+    # No host port published — the proxy is reachable only on controller-net.
+    # If you ever need to debug from the host, add `ports: [ "127.0.0.1:2375:2375" ]`
+    # *temporarily* and remove it again.
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+
+  # ---------------------------------------------------------------------------
+  # controller
+  # ---------------------------------------------------------------------------
+  # The single always-on application: serves the SPA, the REST API, and the
+  # WebSocket stream. Holds the SQLite state DB. Talks to docker-socket-proxy
+  # over the internal network to spawn/manage acc-server-wine instances.
+  # ---------------------------------------------------------------------------
+  controller:
+    build:
+      context: ../controller
+      dockerfile: Dockerfile
+    image: accservercontroller:local
+    container_name: acc-controller
+    restart: unless-stopped
+    depends_on:
+      docker-socket-proxy:
+        condition: service_started
+    environment:
+      # --- Docker plumbing -----------------------------------------------------
+      CONTROLLER_DOCKER_API_URL: http://docker-socket-proxy:2375
+      DOCKER_SOCKET_PROXY_URL: http://docker-socket-proxy:2375  # alias for clarity
+      # --- HTTP listener -------------------------------------------------------
+      CONTROLLER_LISTEN: 0.0.0.0:8080
+      CONTROLLER_PUBLIC_BASE_URL: ${CONTROLLER_PUBLIC_BASE_URL:-}
+      # --- Persistence ---------------------------------------------------------
+      CONTROLLER_DB_PATH: /var/lib/controller/data/controller.db
+      # --- ACC binary + per-instance config storage (inside container) --------
+      CONTROLLER_ACC_BINARY_PATH: /srv/acc/binary
+      CONTROLLER_ACC_CFG_ROOT: /srv/acc/cfg
+      # --- Bootstrap admin (empty = skip first-run admin creation) ------------
+      CONTROLLER_FIRST_ADMIN_USERNAME: ${CONTROLLER_FIRST_ADMIN_USERNAME:-admin}
+      CONTROLLER_FIRST_ADMIN_PASSWORD: ${CONTROLLER_FIRST_ADMIN_PASSWORD:-}
+      # --- Logging -------------------------------------------------------------
+      CONTROLLER_LOG_LEVEL: ${CONTROLLER_LOG_LEVEL:-info}
+      # --- Auto-pause defaults -------------------------------------------------
+      CONTROLLER_IDLE_TIMEOUT_SECONDS: ${CONTROLLER_IDLE_TIMEOUT_SECONDS:-1800}
+    volumes:
+      # SQLite DB lives here. Survives `docker compose down`, dies on `down -v`.
+      - controller-db:/var/lib/controller/data
+      # ACC server binary (accServer.exe + DLLs). Read-only — the controller
+      # never mutates the binary; per-instance state lives in cfg volumes.
+      - acc-binary:/srv/acc/binary:ro
+      # Parent dir under which per-instance cfg volumes are mounted. Individual
+      # acc-cfg-<uuid> volumes are created dynamically by the controller and
+      # do NOT live here directly — this mount lets the controller stage
+      # per-instance files / read logs without going through docker exec.
+      - acc-cfg-shared:/srv/acc/cfg
+    ports:
+      # The single user-facing endpoint. Put a reverse proxy + TLS in front
+      # of this for any non-loopback exposure (see README "Security notes").
+      - "${CONTROLLER_HTTP_PORT:-8080}:8080"
+    networks:
+      - controller-net
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- --tries=1 --timeout=4 http://127.0.0.1:8080/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    mem_limit: 512m
+    security_opt:
+      - no-new-privileges:true
+
+# =============================================================================
+# Volumes
+# =============================================================================
+volumes:
+  # Controller SQLite DB (users, sessions, instance metadata, audit log).
+  controller-db:
+    driver: local
+  # ACC server binary share. By default this is a managed volume that the host
+  # rsyncs into via `docker run --rm -v acc-server-linux_acc-binary:/dst ...`.
+  # If you'd rather bind-mount a host directory, see bind-mount-acc-binary.example.yml.
+  acc-binary:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${ACC_BINARY_HOST_PATH:-/srv/acc/binary}
+  # Parent directory under which the controller manages per-instance cfg dirs.
+  # The actual per-instance volumes (acc-cfg-<uuid>) are created dynamically.
+  acc-cfg-shared:
+    driver: local
+
+# =============================================================================
+# Networks
+# =============================================================================
+networks:
+  # User-defined bridge so service-name DNS resolution works
+  # (controller -> docker-socket-proxy:2375). NOT marked `internal: true`
+  # because the controller needs egress for image pulls during instance spawn.
+  controller-net:
+    driver: bridge
+    name: acc-controller-net

@@ -1,0 +1,58 @@
+# =============================================================================
+# Optional overlay — alternative ACC binary mount strategies
+# =============================================================================
+#
+# `compose.yml` declares the `acc-binary` volume as a `bind` driver pointing
+# at ${ACC_BINARY_HOST_PATH:-/srv/acc/binary}. This overlay demonstrates two
+# alternatives:
+#
+#   (A) Use a managed Docker volume (no host path), and rsync into it via a
+#       one-shot helper container.
+#   (B) Bind-mount a *different* host path purely from the compose file,
+#       without touching .env.
+#
+# Apply with:
+#     docker compose -f compose.yml -f bind-mount-acc-binary.example.yml up -d
+#
+# Only one of (A) / (B) should be active at a time — pick one and delete the
+# other before using.
+# =============================================================================
+
+services:
+
+  controller:
+    # No service-level change needed; we only override the volume definition.
+    # This `controller:` block exists so this file is a valid standalone
+    # compose override (compose needs at least one service to know the
+    # overlay context).
+    profiles: ["__never__"]
+
+volumes:
+
+  # ---------------------------------------------------------------------------
+  # (A) Fully managed Docker volume.
+  # ---------------------------------------------------------------------------
+  # Drop the bind driver entirely; Docker manages the storage. Populate it
+  # once with a helper container, e.g.:
+  #
+  #   docker run --rm -v acc-server-linux_acc-binary:/dst \
+  #              -v /path/on/host/to/acc:/src \
+  #              alpine sh -c 'cp -a /src/. /dst/'
+  #
+  # Uncomment this block AND comment out (B) to use this strategy.
+  # ---------------------------------------------------------------------------
+  # acc-binary:
+  #   driver: local
+  #   # No driver_opts -> default local driver, managed under /var/lib/docker.
+
+  # ---------------------------------------------------------------------------
+  # (B) Bind-mount a hard-coded alternate path (e.g. a ZFS dataset, an NFS
+  # mount on the host, or a non-default location). Replace the device path
+  # with yours.
+  # ---------------------------------------------------------------------------
+  acc-binary:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /mnt/zfs/games/acc-server-binary

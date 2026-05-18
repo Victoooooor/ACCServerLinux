@@ -1,0 +1,402 @@
+// SPDX-License-Identifier: MIT
+//
+// Tests for acc::lazytainer::SidecarManager.
+//
+// What's testable without a live Docker daemon:
+//   * buildSpec() — the label/cap/network/mount/env shape. This is the
+//     core of the module: every per-instance knob in SidecarConfig must
+//     land in the right label slot with the right stringification.
+//
+// What we intentionally don't exercise here:
+//   * spawn / recreate / destroy / isRunning — these are coroutines over
+//     acc::docker::Client. The Client is a concrete class without a
+//     virtual seam, so mocking it cleanly would either require:
+//       (a) extracting an interface + injection layer just for tests, or
+//       (b) running drogon::app() on a worker thread + intercepting HTTP.
+//     Both are heavier than the value they add — spawn() is a 3-line
+//     wrapper over already-tested Client methods, and destroy() is the
+//     same with a 404-swallow. Integration coverage for both will live
+//     in the future docker-integration test suite (see tests/docker
+//     TODOs). The interesting failure mode — wrong spec going to the
+//     daemon — is fully covered by the buildSpec tests below.
+
+#include "lazytainer/config.hpp"
+#include "lazytainer/sidecar.hpp"
+
+#include "docker/client.hpp"
+#include "docker/types.hpp"
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+using namespace acc::lazytainer;
+
+namespace {
+
+// Convenience: build a Client we don't actually use. SidecarManager only
+// stores the reference; buildSpec never touches it.
+acc::docker::Client makeUnusedClient()
+{
+    acc::docker::Client::Config cfg;
+    cfg.baseUrl = "http://docker-socket-proxy:2375";
+    return acc::docker::Client{cfg, /*http=*/nullptr};
+}
+
+SidecarConfig makeBaseCfg()
+{
+    SidecarConfig c;
+    c.instanceId        = "11111111-2222-3333-4444-555555555555";
+    c.udpPort           = 9231;
+    c.tcpPort           = 9232;
+    c.targetContainerId = "deadbeefcafef00d";
+    // leave the rest at struct defaults so each test can mutate one knob
+    return c;
+}
+
+// Look up a label by exact key, returning "" if absent — saves boilerplate
+// in every assertion.
+std::string labelOrEmpty(const acc::docker::ContainerCreateSpec& s,
+                         const std::string& key)
+{
+    auto it = s.labels.find(key);
+    if (it == s.labels.end()) return {};
+    return it->second;
+}
+
+}  // namespace
+
+// =========================================================================
+// Image + name
+// =========================================================================
+
+TEST(SidecarBuildSpecTest, ImageRefFlowsThrough)
+{
+    auto client = makeUnusedClient();
+    SidecarManager m{client, "ghcr.io/vmorganp/lazytainer:pinned-sha256-abc"};
+
+    auto spec = m.buildSpec(makeBaseCfg());
+    EXPECT_EQ(spec.image, "ghcr.io/vmorganp/lazytainer:pinned-sha256-abc");
+}
+
+TEST(SidecarBuildSpecTest, ContainerNameDerivesFromInstanceId)
+{
+    auto client = makeUnusedClient();
+    SidecarManager m{client, "img:test"};
+
+    auto spec = m.buildSpec(makeBaseCfg());
+    EXPECT_EQ(spec.name, "lazytainer-11111111-2222-3333-4444-555555555555");
+}
+
+TEST(SidecarBuildSpecTest, NameIsUniquePerInstance)
+{
+    auto client = makeUnusedClient();
+    SidecarManager m{client, "img:test"};
+
+    auto a = makeBaseCfg();
+    a.instanceId = "aaa";
+    auto b = makeBaseCfg();
+    b.instanceId = "bbb";
+
+    EXPECT_NE(m.buildSpec(a).name, m.buildSpec(b).name);
+}
+
+// =========================================================================
+// Labels — the heart of the integration with lazytainer
+// =========================================================================
+
+TEST(SidecarBuildSpecTest, GroupLabelMatchesInstanceId)
+{
+    auto client = makeUnusedClient();
+    SidecarManager m{client, "img:test"};
+
+    auto spec = m.buildSpec(makeBaseCfg());
+    EXPECT_EQ(labelOrEmpty(spec, "lazytainer.group"),
+              "11111111-2222-3333-4444-555555555555");
+}
+
+TEST(SidecarBuildSpecTest, PortsLabelEncodesUdpThenTcp)
+{
+    auto client = makeUnusedClient();
+    SidecarManager m{client, "img:test"};
+
+    auto cfg = makeBaseCfg();
+    cfg.udpPort = 9233;
+    cfg.tcpPort = 9234;
+    auto spec = m.buildSpec(cfg);
+
+    EXPECT_EQ(labelOrEmpty(
+                  spec,
+                  "lazytainer.group.11111111-2222-3333-4444-555555555555.ports"),
+              "9233,9234");
+}
+
+TEST(SidecarBuildSpecTest, PortsLabelHandlesEdgePortNumbers)
+{
+    auto client = makeUnusedClient();
+    SidecarManager m{client, "img:test"};
+
+    auto cfg = makeBaseCfg();
+    cfg.udpPort = 1;
+    cfg.tcpPort = 65535;
+    auto spec = m.buildSpec(cfg);
+
+    EXPECT_EQ(labelOrEmpty(
+                  spec,
+                  "lazytainer.group.11111111-2222-3333-4444-555555555555.ports"),
+              "1,65535");
+}
+
+TEST(SidecarBuildSpecTest, SleepMethodIsPause)
+{
+    auto client = makeUnusedClient();
+    SidecarManager m{client, "img:test"};
+
+    auto spec = m.buildSpec(makeBaseCfg());
+    EXPECT_EQ(labelOrEmpty(
+                  spec,
+                  "lazytainer.group.11111111-2222-3333-4444-555555555555.sleepMethod"),
+              "pause");
+}
+
+TEST(SidecarBuildSpecTest, NetInterfaceDefault)
+{
+    auto client = makeUnusedClient();
+    SidecarManager m{client, "img:test"};
+
+    auto spec = m.buildSpec(makeBaseCfg());
+    EXPECT_EQ(labelOrEmpty(
+                  spec,
+                  "lazytainer.group.11111111-2222-3333-4444-555555555555.netInterface"),
+              "eth0");
+}
+
+TEST(SidecarBuildSpecTest, NetInterfaceCustom)
+{
+    auto client = makeUnusedClient();
+    SidecarManager m{client, "img:test"};
+
+    auto cfg = makeBaseCfg();
+    cfg.netInterface = "ens5";
+    auto spec = m.buildSpec(cfg);
+    EXPECT_EQ(labelOrEmpty(
+                  spec,
+                  "lazytainer.group.11111111-2222-3333-4444-555555555555.netInterface"),
+              "ens5");
+}
+
+TEST(SidecarBuildSpecTest, InactiveTimeoutDefault1800Seconds)
+{
+    auto client = makeUnusedClient();
+    SidecarManager m{client, "img:test"};
+
+    auto spec = m.buildSpec(makeBaseCfg());
+    // 30 minutes -> 1800 seconds, bare integer.
+    EXPECT_EQ(labelOrEmpty(
+                  spec,
+                  "lazytainer.group.11111111-2222-3333-4444-555555555555.inactiveTimeout"),
+              "1800");
+}
+
+TEST(SidecarBuildSpecTest, InactiveTimeoutCustomFlowsThroughAsSeconds)
+{
+    auto client = makeUnusedClient();
+    SidecarManager m{client, "img:test"};
+
+    auto cfg = makeBaseCfg();
+    cfg.inactiveTimeout = std::chrono::seconds{42};
+    auto spec = m.buildSpec(cfg);
+    EXPECT_EQ(labelOrEmpty(
+                  spec,
+                  "lazytainer.group.11111111-2222-3333-4444-555555555555.inactiveTimeout"),
+              "42");
+}
+
+TEST(SidecarBuildSpecTest, InactiveTimeoutAcceptsHours)
+{
+    auto client = makeUnusedClient();
+    SidecarManager m{client, "img:test"};
+
+    auto cfg = makeBaseCfg();
+    cfg.inactiveTimeout = std::chrono::hours{2};
+    auto spec = m.buildSpec(cfg);
+    // chrono::hours{2} -> 7200 seconds. Critical: no "h" suffix, no
+    // millisecond unit.
+    EXPECT_EQ(labelOrEmpty(
+                  spec,
+                  "lazytainer.group.11111111-2222-3333-4444-555555555555.inactiveTimeout"),
+              "7200");
+}
+
+TEST(SidecarBuildSpecTest, MinPacketThresholdDefault5)
+{
+    auto client = makeUnusedClient();
+    SidecarManager m{client, "img:test"};
+
+    auto spec = m.buildSpec(makeBaseCfg());
+    EXPECT_EQ(labelOrEmpty(
+                  spec,
+                  "lazytainer.group.11111111-2222-3333-4444-555555555555.minPacketThreshold"),
+              "5");
+}
+
+TEST(SidecarBuildSpecTest, MinPacketThresholdCustomFlowsThrough)
+{
+    auto client = makeUnusedClient();
+    SidecarManager m{client, "img:test"};
+
+    auto cfg = makeBaseCfg();
+    cfg.minPacketThreshold = 250;
+    auto spec = m.buildSpec(cfg);
+    EXPECT_EQ(labelOrEmpty(
+                  spec,
+                  "lazytainer.group.11111111-2222-3333-4444-555555555555.minPacketThreshold"),
+              "250");
+}
+
+TEST(SidecarBuildSpecTest, PollRateDefault60Seconds)
+{
+    auto client = makeUnusedClient();
+    SidecarManager m{client, "img:test"};
+
+    auto spec = m.buildSpec(makeBaseCfg());
+    EXPECT_EQ(labelOrEmpty(
+                  spec,
+                  "lazytainer.group.11111111-2222-3333-4444-555555555555.pollRate"),
+              "60");
+}
+
+TEST(SidecarBuildSpecTest, PollRateCustomFlowsThroughAsSeconds)
+{
+    auto client = makeUnusedClient();
+    SidecarManager m{client, "img:test"};
+
+    auto cfg = makeBaseCfg();
+    cfg.pollRate = std::chrono::seconds{15};
+    auto spec = m.buildSpec(cfg);
+    EXPECT_EQ(labelOrEmpty(
+                  spec,
+                  "lazytainer.group.11111111-2222-3333-4444-555555555555.pollRate"),
+              "15");
+}
+
+TEST(SidecarBuildSpecTest, EmitsExactlySevenLabels)
+{
+    // Defensive: if someone adds a label they MUST add a test for it
+    // above. Number bump in this assertion forces the conversation.
+    auto client = makeUnusedClient();
+    SidecarManager m{client, "img:test"};
+
+    auto spec = m.buildSpec(makeBaseCfg());
+    EXPECT_EQ(spec.labels.size(), 7u);
+}
+
+TEST(SidecarBuildSpecTest, AllPerInstanceLabelsScopedByInstanceId)
+{
+    // The per-knob labels must include the instance id in their key.
+    // Without that, two sidecars on the same host would clobber each
+    // other's settings inside lazytainer's group map.
+    auto client = makeUnusedClient();
+    SidecarManager m{client, "img:test"};
+
+    auto cfg = makeBaseCfg();
+    cfg.instanceId = "abc-instance";
+    auto spec = m.buildSpec(cfg);
+
+    int scoped = 0;
+    for (const auto& [k, v] : spec.labels) {
+        (void)v;
+        if (k.rfind("lazytainer.group.abc-instance.", 0) == 0) ++scoped;
+    }
+    // 6 per-knob labels (ports, netInterface, sleepMethod,
+    // inactiveTimeout, minPacketThreshold, pollRate) — the 7th is the
+    // un-scoped "lazytainer.group" tag.
+    EXPECT_EQ(scoped, 6);
+}
+
+// =========================================================================
+// Capabilities + network mode
+// =========================================================================
+
+TEST(SidecarBuildSpecTest, NetworkModeIsHost)
+{
+    auto client = makeUnusedClient();
+    SidecarManager m{client, "img:test"};
+
+    auto spec = m.buildSpec(makeBaseCfg());
+    ASSERT_TRUE(spec.networkMode.has_value());
+    EXPECT_EQ(*spec.networkMode, "host");
+}
+
+TEST(SidecarBuildSpecTest, CapAddIncludesNetAdminAndNetRaw)
+{
+    auto client = makeUnusedClient();
+    SidecarManager m{client, "img:test"};
+
+    auto spec = m.buildSpec(makeBaseCfg());
+    EXPECT_NE(std::find(spec.capAdd.begin(), spec.capAdd.end(), "NET_ADMIN"),
+              spec.capAdd.end());
+    EXPECT_NE(std::find(spec.capAdd.begin(), spec.capAdd.end(), "NET_RAW"),
+              spec.capAdd.end());
+}
+
+// =========================================================================
+// Restart policy + environment
+// =========================================================================
+
+TEST(SidecarBuildSpecTest, RestartPolicyUnlessStopped)
+{
+    auto client = makeUnusedClient();
+    SidecarManager m{client, "img:test"};
+
+    auto spec = m.buildSpec(makeBaseCfg());
+    ASSERT_TRUE(spec.restartPolicy.has_value());
+    EXPECT_EQ(spec.restartPolicy->name, "unless-stopped");
+}
+
+TEST(SidecarBuildSpecTest, EnvCarriesVerboseAndIpv6Disabled)
+{
+    auto client = makeUnusedClient();
+    SidecarManager m{client, "img:test"};
+
+    auto spec = m.buildSpec(makeBaseCfg());
+    EXPECT_NE(std::find(spec.env.begin(), spec.env.end(), std::string{"VERBOSE=true"}),
+              spec.env.end());
+    EXPECT_NE(std::find(spec.env.begin(), spec.env.end(),
+                        std::string{"IPV6_DISABLED=true"}),
+              spec.env.end());
+}
+
+TEST(SidecarBuildSpecTest, EnvRoutesDockerHostThroughSocketProxy)
+{
+    // Security-critical: must NOT bind /var/run/docker.sock directly. The
+    // sidecar should talk to the socket-proxy the same way the controller
+    // does. If a future refactor accidentally swaps this for a host bind
+    // mount, this test plus the absence-of-mount test below will fail.
+    auto client = makeUnusedClient();
+    SidecarManager m{client, "img:test"};
+
+    auto spec = m.buildSpec(makeBaseCfg());
+    EXPECT_NE(std::find(spec.env.begin(), spec.env.end(),
+                        std::string{"DOCKER_HOST=tcp://docker-socket-proxy:2375"}),
+              spec.env.end());
+}
+
+TEST(SidecarBuildSpecTest, NoHostDockerSocketBindMount)
+{
+    // Sister assertion to the DOCKER_HOST test: there should be NO mount
+    // exposing /var/run/docker.sock into the sidecar. Mounts are the path
+    // a regression would take to give lazytainer raw socket access.
+    auto client = makeUnusedClient();
+    SidecarManager m{client, "img:test"};
+
+    auto spec = m.buildSpec(makeBaseCfg());
+    for (const auto& mt : spec.mounts) {
+        EXPECT_NE(mt.source, "/var/run/docker.sock");
+        EXPECT_NE(mt.target, "/var/run/docker.sock");
+    }
+}

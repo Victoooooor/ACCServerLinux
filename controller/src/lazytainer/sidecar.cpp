@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: MIT
+//
+// Implementation of acc::lazytainer::SidecarManager. See sidecar.hpp for
+// the contract.
+//
+// The interesting work here is buildSpec(): it lifts a SidecarConfig into
+// the exact ContainerCreateSpec docs/architecture.md prescribes. Everything
+// else (spawn / recreate / destroy / isRunning) is a small wrapper over
+// the docker::Client coroutines, with idempotency baked into destroy().
+
+#include "lazytainer/sidecar.hpp"
+
+#include "docker/errors.hpp"
+#include "docker/types.hpp"
+
+#include <drogon/utils/coroutine.h>
+
+#include <chrono>
+#include <string>
+#include <string_view>
+#include <utility>
+
+namespace acc::lazytainer {
+
+namespace {
+
+// One source of truth for the label prefix. Every per-instance label is
+// "lazytainer.group.<instanceId>.<knob>" — group as a noun in lazytainer's
+// vocabulary maps to "instance" in ours.
+std::string groupPrefix(std::string_view instanceId)
+{
+    std::string p;
+    p.reserve(std::string_view{"lazytainer.group."}.size() + instanceId.size());
+    p.append("lazytainer.group.");
+    p.append(instanceId);
+    return p;
+}
+
+// Render a chrono::seconds as a bare integer-second string. Lazytainer
+// parses this with strconv.Atoi so a trailing "s" would be rejected.
+std::string secondsAsString(std::chrono::seconds s)
+{
+    return std::to_string(s.count());
+}
+
+// "udp,tcp" — the order is fixed; lazytainer's parser is comma-split and
+// position-agnostic, but we keep UDP first because that's the gameplay
+// port and the one most likely to receive the wake-up packet.
+std::string portsLabel(std::uint16_t udp, std::uint16_t tcp)
+{
+    std::string out;
+    out.reserve(12);
+    out.append(std::to_string(udp));
+    out.push_back(',');
+    out.append(std::to_string(tcp));
+    return out;
+}
+
+}  // namespace
+
+SidecarManager::SidecarManager(acc::docker::Client& docker, std::string imageRef)
+    : docker_(docker), imageRef_(std::move(imageRef))
+{
+}
+
+acc::docker::ContainerCreateSpec SidecarManager::buildSpec(
+    const SidecarConfig& cfg) const
+{
+    acc::docker::ContainerCreateSpec spec;
+
+    // ---- Top-level / Config ----
+    spec.image = imageRef_;
+    // Deterministic name keyed on the instance id — guarantees one sidecar
+    // per instance and lets `docker ps --filter name=lazytainer-...` work
+    // from the host without going through the controller.
+    spec.name = "lazytainer-" + cfg.instanceId;
+
+    // Environment:
+    //   VERBOSE        — turn on lazytainer's detailed logging so the
+    //                    controller's log-tail UI surfaces useful state.
+    //   IPV6_DISABLED  — we don't allocate v6 ports for ACC instances,
+    //                    so skip the v6 packet counters entirely.
+    //   DOCKER_HOST    — route lazytainer's Docker SDK through the same
+    //                    Tecnativa socket-proxy the controller uses, so a
+    //                    sidecar compromise doesn't equal raw socket
+    //                    access. lazytainer uses the standard Go Docker
+    //                    SDK which respects DOCKER_HOST via client.FromEnv().
+    //                    The socket-proxy MUST expose containers/pause +
+    //                    containers/unpause (compose env: PAUSE=1) for
+    //                    this to work; that's tracked in docker/compose.yml.
+    //
+    //                    Security tradeoff (chosen path = socket-proxy):
+    //                      * pro: sidecar shares the controller's least-privilege
+    //                        Docker surface — read containers + pause/unpause
+    //                        only. A compromised lazytainer cannot exec into
+    //                        a container, build images, or write the host fs.
+    //                      * con: a network hop is added between sidecar and
+    //                        daemon; if socket-proxy is down, sidecars lose
+    //                        their ability to pause/unpause and effectively
+    //                        no-op (lazytainer logs DSN errors but does not
+    //                        crash).
+    //                      * fallback (NOT used here): bind-mount
+    //                        /var/run/docker.sock read-write into the
+    //                        sidecar. Simpler, but a sidecar compromise
+    //                        would equal root on the host — which is the
+    //                        exact reason we run socket-proxy.
+    //                    See docs/architecture.md "Docker Engine API access
+    //                    pattern" for the matching argument used for the
+    //                    controller itself.
+    spec.env = {
+        "VERBOSE=true",
+        "IPV6_DISABLED=true",
+        "DOCKER_HOST=tcp://docker-socket-proxy:2375",
+    };
+
+    // ---- Labels ----
+    // Lazytainer groups containers by the `lazytainer.group` label, then
+    // reads its per-group settings from `lazytainer.group.<id>.<knob>`
+    // labels on the SAME sidecar container (NOT on the target). The ACC
+    // instance container must independently carry
+    // `lazytainer.group=<instanceId>` so lazytainer can locate it as the
+    // pause target — that's the caller's responsibility (see sidecar.hpp).
+    const auto p = groupPrefix(cfg.instanceId);
+    spec.labels = {
+        {"lazytainer.group",              cfg.instanceId},
+        {p + ".ports",                    portsLabel(cfg.udpPort, cfg.tcpPort)},
+        {p + ".netInterface",             cfg.netInterface},
+        {p + ".sleepMethod",              "pause"},
+        {p + ".inactiveTimeout",          secondsAsString(cfg.inactiveTimeout)},
+        {p + ".minPacketThreshold",       std::to_string(cfg.minPacketThreshold)},
+        {p + ".pollRate",                 secondsAsString(cfg.pollRate)},
+    };
+
+    // ---- HostConfig ----
+    // Lazytainer needs to read raw packet counters from the host's network
+    // namespace — host networking + NET_ADMIN/NET_RAW caps are the
+    // straightforward way to make that work. We deliberately do NOT drop
+    // ALL caps here, because the entrypoint shell of the upstream image
+    // expects a small handful of default caps to function.
+    spec.networkMode = "host";
+    spec.capAdd = {"NET_ADMIN", "NET_RAW"};
+
+    // `unless-stopped` so a host reboot brings the sidecar back without
+    // the controller having to track it across boots — the controller
+    // reconciles on startup, but this avoids a wake-the-server gap.
+    spec.restartPolicy =
+        acc::docker::RestartPolicy{"unless-stopped", /*maximumRetryCount=*/0};
+
+    return spec;
+}
+
+drogon::Task<std::string> SidecarManager::spawn(const SidecarConfig& cfg)
+{
+    const auto spec = buildSpec(cfg);
+    auto created = co_await docker_.createContainer(spec);
+    co_await docker_.startContainer(created.id);
+    co_return created.id;
+}
+
+drogon::Task<std::string> SidecarManager::recreate(
+    std::string_view oldSidecarId, const SidecarConfig& newCfg)
+{
+    // Order matters: destroy first so the new container's name (derived
+    // from instanceId) is free. Otherwise createContainer hits 409
+    // CONFLICT on the deterministic name.
+    co_await destroy(oldSidecarId);
+    co_return co_await spawn(newCfg);
+}
+
+drogon::Task<void> SidecarManager::destroy(std::string_view sidecarId)
+{
+    // Best-effort stop with a 5-second grace — lazytainer's main loop
+    // checks the signal channel every second so this is comfortably
+    // generous. A missing container (404) is treated as success because
+    // the caller's goal state ("gone") is already true.
+    try {
+        co_await docker_.stopContainer(sidecarId, std::chrono::seconds{5});
+    } catch (const acc::docker::DockerNotFound&) {
+        // already gone — fall through to remove (which will also 404)
+    } catch (const acc::docker::DockerConflict&) {
+        // already stopped — remove will still proceed
+    }
+
+    try {
+        co_await docker_.removeContainer(sidecarId, /*force=*/false);
+    } catch (const acc::docker::DockerNotFound&) {
+        // success: target state reached
+    }
+    co_return;
+}
+
+drogon::Task<bool> SidecarManager::isRunning(std::string_view sidecarId)
+{
+    try {
+        auto inspect = co_await docker_.inspectContainer(sidecarId);
+        co_return inspect.state.running && !inspect.state.paused;
+    } catch (const acc::docker::DockerNotFound&) {
+        co_return false;
+    }
+}
+
+}  // namespace acc::lazytainer

@@ -102,6 +102,7 @@ add_subdirectory(src/instance)
 add_subdirectory(src/docker)
 add_subdirectory(src/db)
 add_subdirectory(src/auth)
+add_subdirectory(src/lazytainer)
 
 # ---------- Library: controller_core ----------
 # Keep handlers/business logic in a library so tests can link against it
@@ -118,6 +119,7 @@ target_link_libraries(controller_core
         controller_docker
         controller_db
         controller_auth
+        controller_lazytainer
     PRIVATE
         controller_warnings
 )

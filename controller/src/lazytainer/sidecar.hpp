@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: MIT
+//
+// Lazytainer sidecar lifecycle manager.
+//
+// One SidecarManager talks to one acc::docker::Client and orchestrates the
+// `lazytainer-<instanceId>` containers paired with each ACC server. The
+// manager owns:
+//   * Building the ContainerCreateSpec (labels + caps + mounts) that
+//     turns vanilla lazytainer into the per-instance watchdog architecture.md
+//     describes.
+//   * spawn / recreate / destroy, all returning drogon::Task so they
+//     compose with the rest of the controller's async machinery.
+//   * isRunning probe for callers that want to refuse to update an
+//     instance's config when its sidecar is unhealthy.
+//
+// The manager is intentionally stateless beyond its Client reference and
+// imageRef — sidecar state of record is the SQLite `instances.sidecar_container_id`
+// column, written by the caller after spawn() returns.
+//
+// Threading: same rules as acc::docker::Client. Methods are safe to call
+// concurrently from any Drogon event loop; the underlying HttpClient is
+// shared_ptr-managed.
+
+#pragma once
+
+#include "docker/client.hpp"
+#include "docker/types.hpp"
+#include "lazytainer/config.hpp"
+
+#include <drogon/utils/coroutine.h>
+
+#include <string>
+#include <string_view>
+
+namespace acc::lazytainer {
+
+class SidecarManager {
+public:
+    // Default image ref points at the upstream lazytainer container. The
+    // controller will typically pin a specific digest in production —
+    // pass that here.
+    explicit SidecarManager(
+        acc::docker::Client& docker,
+        std::string          imageRef = "ghcr.io/vmorganp/lazytainer:main");
+
+    // Non-copyable, non-movable: the manager holds a Client& reference,
+    // so moving it would invalidate the bound docker_ in callers.
+    SidecarManager(const SidecarManager&)            = delete;
+    SidecarManager& operator=(const SidecarManager&) = delete;
+    SidecarManager(SidecarManager&&)                 = delete;
+    SidecarManager& operator=(SidecarManager&&)      = delete;
+    ~SidecarManager()                                = default;
+
+    // Create + start a sidecar for the given instance.
+    // Returns the Docker container id of the new sidecar.
+    //
+    // On failure throws acc::docker::DockerError or its subclasses —
+    // callers should treat DockerConflict on "name already taken" as
+    // "stale sidecar from a previous run; destroy + retry".
+    drogon::Task<std::string> spawn(const SidecarConfig& cfg);
+
+    // Replace an existing sidecar with one built from `newCfg`. Implemented
+    // as destroy(old) + spawn(new) — there is no in-place Docker mutation
+    // for labels/env in the Engine API, so a recreate is the only way to
+    // change inactiveTimeout, ports, etc.
+    //
+    // Returns the new sidecar's container id.
+    drogon::Task<std::string> recreate(std::string_view      oldSidecarId,
+                                       const SidecarConfig& newCfg);
+
+    // Stop + remove a sidecar. Idempotent: a 404 from either call is
+    // swallowed (the caller's goal — "make it gone" — is already true).
+    drogon::Task<void> destroy(std::string_view sidecarId);
+
+    // True iff the sidecar container's state is "running" (not paused,
+    // not exited). A paused sidecar would be a bug — lazytainer is the
+    // pauser, never the pausee — so we treat any non-running state as
+    // "unhealthy" for the manager's purposes.
+    drogon::Task<bool> isRunning(std::string_view sidecarId);
+
+    // Visible to tests so the label/cap/network/mount shape can be
+    // asserted without needing a Docker daemon. Production code calls
+    // this only through spawn().
+    [[nodiscard]] acc::docker::ContainerCreateSpec buildSpec(
+        const SidecarConfig& cfg) const;
+
+private:
+    acc::docker::Client& docker_;
+    std::string          imageRef_;
+};
+
+}  // namespace acc::lazytainer

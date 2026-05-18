@@ -1,0 +1,29 @@
+build/
+build-*/
+cmake-build*/
+out/
+_deps/
+
+# CMake cruft if someone runs in-tree
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+install_manifest.txt
+
+compile_commands.json
+.cache/
+.ccache/
+
+# IDE
+*.user
+.vscode/
+.idea/
+*.swp
+*~
+
+# Object / binary leftovers
+*.o
+*.obj
+*.a
+*.so
+*.so.*

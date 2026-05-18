@@ -1,0 +1,44 @@
+# VCS
+.git
+.gitignore
+.gitattributes
+
+# Build artifacts
+build/
+build-*/
+cmake-build*/
+out/
+_deps/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+compile_commands.json
+install_manifest.txt
+
+# Caches
+.cache/
+.ccache/
+ccache/
+
+# Object / binary
+*.o
+*.obj
+*.a
+*.so
+*.so.*
+*.dylib
+*.dll
+*.exe
+*.pdb
+
+# Editor / IDE
+.vscode/
+.idea/
+*.user
+*.swp
+*~
+
+# Docker / docs (not needed in image)
+Dockerfile
+.dockerignore
+README.md

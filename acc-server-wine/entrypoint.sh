@@ -97,7 +97,13 @@ start_xvfb
 init_wine_prefix
 check_binary
 
-cd "${CFG_DIR}"
-log "exec wine64 ${BIN_EXE}"
+# accServer expects its install-dir layout: parent dir contains `cfg/`,
+# `log/`, `results/`. The handbook (III.1) places the server in
+# Steam\steamapps\common\Assetto Corsa Competizione\server, and the
+# binary reads configs at `./cfg/<file>.json` relative to cwd. Our cfg
+# bind is at /opt/server/cfg, so cwd must be /opt/server (the parent)
+# for `./cfg/*.json` to resolve to our files.
+cd /opt/server
+log "exec wine64 ${BIN_EXE} (cwd=$(pwd))"
 # exec so tini sees wine64 as the supervised PID; signals propagate correctly.
 exec wine64 "${BIN_EXE}"

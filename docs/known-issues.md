@@ -1,6 +1,32 @@
 # Known Issues
 
-## accServer.exe self-terminates under Wine/Proton after lobby registration
+## ✅ RESOLVED — accServer.exe self-terminates under Wine after lobby registration
+
+**Root cause: entrypoint ran with cwd = config dir, but accServer expects
+cwd = server install dir and reads configs from `./cfg/<file>.json`.**
+With cwd = `/opt/server/cfg` it looked for `cfg/cfg/<file>.json` which
+didn't exist, fell back to defaults, and the defaults have
+`ignorePrematureDisconnects=1` which Kunos's anti-Wine check refuses.
+Three orthogonal fixes landed:
+
+1. `acc-server-wine/entrypoint.sh`: `cd /opt/server` (parent of `cfg/`),
+   not `/opt/server/cfg`. Now `./cfg/*.json` resolves to our bind-mounted
+   configs.
+2. `controller/src/instance/config_io.cpp`: write configs as UTF-16LE
+   without BOM (matches accServer's own output format; UTF-8 was
+   silently rejected per ACC Server Admin Handbook §III.2).
+3. `scripts/smoke-test.sh`: payload now includes a non-race session
+   (P) in addition to R. Per handbook §IV remark 1, accServer refuses
+   to start without at least one non-race session.
+
+Verified: `status=running restarts=0`, `udp 0.0.0.0:9231` +
+`tcp 0.0.0.0:9232` LISTENING, accServer log shows `Starting server
+smoke-test` (our serverName), `FileToStruct cfg/eventRules.json` (our
+configs picked up), no Wine-related exit.
+
+## Historical (the original issue — kept for context)
+
+### Symptom
 
 **Symptom.** Per-instance ACC container reaches:
 

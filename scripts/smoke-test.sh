@@ -336,6 +336,7 @@ create_payload() {
       "rain": 0.0,
       "weatherRandomness": 1,
       "sessions": [
+        {"hourOfDay": 10, "dayOfWeekend": 3, "timeMultiplier": 1, "sessionType": "P", "sessionDurationMinutes": 10},
         {"hourOfDay": 14, "dayOfWeekend": 3, "timeMultiplier": 1, "sessionType": "R", "sessionDurationMinutes": 20}
       ],
       "metaData": "smoke",

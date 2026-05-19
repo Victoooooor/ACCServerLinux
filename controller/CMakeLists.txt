@@ -103,6 +103,7 @@ add_subdirectory(src/docker)
 add_subdirectory(src/db)
 add_subdirectory(src/auth)
 add_subdirectory(src/lazytainer)
+add_subdirectory(src/ws)
 add_subdirectory(src/api/instances)
 
 # ---------- Library: controller_core ----------
@@ -121,6 +122,7 @@ target_link_libraries(controller_core
         controller_db
         controller_auth
         controller_lazytainer
+        controller_ws
         controller_api_instances
     PRIVATE
         controller_warnings

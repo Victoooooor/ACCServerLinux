@@ -30,7 +30,9 @@ export function defaultInstanceConfig(): InstanceConfig {
       trackMedalsRequirement: 0,
       safetyRatingRequirement: -1,
       racecraftRatingRequirement: -1,
-      ignorePrematureDisconnects: 1,
+      // 0 because accServer.exe under Wine emits a fatal-tagged ERR
+      // and stops serving when this is non-zero. Backend default also 0.
+      ignorePrematureDisconnects: 0,
       dumpLeaderboards: 0,
       isRaceLocked: 1,
       randomizeTrackWhenEmpty: 0,

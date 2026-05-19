@@ -70,9 +70,12 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     networks:
       - controller-net
-    # No host port published — the proxy is reachable only on controller-net.
-    # If you ever need to debug from the host, add `ports: [ "127.0.0.1:2375:2375" ]`
-    # *temporarily* and remove it again.
+    # Published on loopback so per-instance lazytainer sidecars (which run on
+    # the host network for packet inspection and therefore can't resolve the
+    # `docker-socket-proxy` compose-DNS name) can still reach the proxy via
+    # 127.0.0.1:2375. Not exposed beyond loopback.
+    ports:
+      - "127.0.0.1:2375:2375"
     # NOTE: read_only is NOT set on this service. tecnativa/docker-socket-proxy's
     # entrypoint regenerates /usr/local/etc/haproxy/haproxy.cfg from env vars at
     # boot via `sed` against an in-image template; a read-only rootfs blocks the

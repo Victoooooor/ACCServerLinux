@@ -31,6 +31,12 @@ start_xvfb() {
         log "Xvfb already running on ${XVFB_DISPLAY}"
         return 0
     fi
+    # docker restart does NOT wipe the writable layer, so any X lockfile left
+    # by a previous crashing wine64 process persists and blocks Xvfb on
+    # restart with "Server is already active for display <n>". Clear them
+    # before launch (paths are root-owned in some images; rm -f tolerates that).
+    display_num="${XVFB_DISPLAY#:}"
+    rm -f "/tmp/.X${display_num}-lock" "/tmp/.X11-unix/X${display_num}" 2>/dev/null || true
     log "starting Xvfb on ${XVFB_DISPLAY} (${XVFB_SCREEN_GEOMETRY})"
     # -nolisten tcp: refuse remote X clients; -ac: skip host-based access checks
     # (irrelevant here since we're the only client, but quiets warnings).

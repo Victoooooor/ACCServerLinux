@@ -314,7 +314,7 @@ create_payload() {
       "trackMedalsRequirement": 0,
       "safetyRatingRequirement": -1,
       "racecraftRatingRequirement": -1,
-      "ignorePrematureDisconnects": 1,
+      "ignorePrematureDisconnects": 0,
       "dumpLeaderboards": 0,
       "isRaceLocked": 1,
       "randomizeTrackWhenEmpty": 0,

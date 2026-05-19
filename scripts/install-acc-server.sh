@@ -88,6 +88,27 @@ fi
 
 echo "[install-acc-server] binary OK at: $ACC_BINARY"
 
+# --- Mirror Steam runtime DLLs next to accServer.exe -------------------------
+# SteamCMD's install layout puts steamclient*.dll / tier0_s*.dll / etc. at
+# $INSTALL_DIR/*.dll, one directory above accServer.exe (at
+# $INSTALL_DIR/server/accServer.exe). Wine's DLL search path is the .exe
+# directory first, so accServer can't find them where they live.
+#
+# Symlinks DO NOT survive bind-mounting the inner `server/` dir into the
+# instance container (the target of `../foo.dll` lands outside the mount).
+# Copy the DLLs alongside accServer.exe so a flat bind of `server/server/`
+# still finds them. Idempotent: skip files that are already up to date.
+shopt -s nullglob || true
+DLLS_MIRRORED=0
+for dll in "$INSTALL_DIR"/*.dll; do
+    dest="${ACC_BINARY_DIR}/$(basename "$dll")"
+    if [[ ! -f "$dest" || "$dll" -nt "$dest" ]]; then
+        cp -f "$dll" "$dest"
+        DLLS_MIRRORED=$((DLLS_MIRRORED + 1))
+    fi
+done
+echo "[install-acc-server] mirrored ${DLLS_MIRRORED} runtime DLL(s) into ${ACC_BINARY_DIR}/"
+
 # --- Write / update docker/.env ----------------------------------------------
 mkdir -p "$(dirname "$ENV_FILE")"
 if [[ ! -f "$ENV_FILE" ]]; then

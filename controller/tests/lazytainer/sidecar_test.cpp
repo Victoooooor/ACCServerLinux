@@ -381,8 +381,12 @@ TEST(SidecarBuildSpecTest, EnvRoutesDockerHostThroughSocketProxy)
     SidecarManager m{client, "img:test"};
 
     auto spec = m.buildSpec(makeBaseCfg());
+    // Sidecar runs on `network: host` and CANNOT resolve compose's
+    // internal DNS name `docker-socket-proxy`; it reaches the proxy
+    // through the loopback-published port instead. See sidecar.cpp
+    // for the matching rationale.
     EXPECT_NE(std::find(spec.env.begin(), spec.env.end(),
-                        std::string{"DOCKER_HOST=tcp://docker-socket-proxy:2375"}),
+                        std::string{"DOCKER_HOST=tcp://127.0.0.1:2375"}),
               spec.env.end());
 }
 

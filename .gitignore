@@ -37,3 +37,7 @@ volumes/
 
 # CRIU checkpoints
 checkpoints/
+
+# emacs autosave / lockfiles
+#*#
+.#*

@@ -67,7 +67,11 @@ struct SettingsConfig {
     int32_t     trackMedalsRequirement{0};
     int32_t     safetyRatingRequirement{-1};
     int32_t     racecraftRatingRequirement{-1};
-    int32_t     ignorePrematureDisconnects{1};
+    // Default 0 because accServer.exe under Wine emits a fatal-tagged ERR
+    // and refuses to keep serving when this is non-zero (Kunos's anti-Wine
+    // safeguard). The accweb Go default is 1; we deliberately diverge for
+    // the Linux/Wine deployment target.
+    int32_t     ignorePrematureDisconnects{0};
     int32_t     dumpLeaderboards{0};
     int32_t     isRaceLocked{1};
     int32_t     randomizeTrackWhenEmpty{0};

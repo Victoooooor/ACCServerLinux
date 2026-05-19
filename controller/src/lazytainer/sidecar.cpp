@@ -107,10 +107,16 @@ acc::docker::ContainerCreateSpec SidecarManager::buildSpec(
     //                    See docs/architecture.md "Docker Engine API access
     //                    pattern" for the matching argument used for the
     //                    controller itself.
+    // Sidecar runs on `network: host` (needs to see host-iface packet
+    // counters for wake-on-traffic), which means it CANNOT resolve the
+    // compose-internal DNS name `docker-socket-proxy`. The proxy is
+    // therefore also published on loopback (`127.0.0.1:2375` — see
+    // docker/compose.yml ports stanza) and the sidecar reaches it via
+    // that address.
     spec.env = {
         "VERBOSE=true",
         "IPV6_DISABLED=true",
-        "DOCKER_HOST=tcp://docker-socket-proxy:2375",
+        "DOCKER_HOST=tcp://127.0.0.1:2375",
     };
 
     // ---- Labels ----

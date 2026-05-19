@@ -21,33 +21,60 @@ ARG DEBIAN_FRONTEND=noninteractive
 
 # Single RUN layer for apt: install runtime deps and purge caches.
 #
-# Why both `wine` and `wine64` on Debian 12:
-#   - `wine64` (the deb) ships only the loader library at /usr/lib/wine/wine64;
-#     it does NOT install a /usr/bin/wine64 launcher and no other CLI tools.
-#   - `wine` (the deb) ships /usr/bin/wine + /usr/bin/wineboot + /usr/bin/wineserver
-#     etc. — `wine` dispatches to the 64-bit loader when WINEARCH=win64.
-#   - We expose `wine64` as a /usr/bin shim that just execs `wine`, so calling
-#     code (entrypoint.sh, test scripts, docs) can say `wine64` per ACC convention
-#     even though Debian's wrapper is named `wine`.
+# WHY WineHQ, not Debian's stock wine:
+#   Debian 12 ships Wine 8.0 (~2023). ACC dedicated server v256 (current as
+#   of this writing) initialises Steam SDK very late in boot, and Wine 8 has
+#   known incompatibilities with the Steam wrapper DLLs ACC bundles — server
+#   reaches `RegisterToLobby succeeded`, then exits silently. WineHQ's
+#   stable channel ships Wine 11.x with NTSYNC support, which fixes both
+#   the Steam DLL load path and the cross-thread sync issues that kill the
+#   server. The repo is the standard upstream-supported one:
+#     https://wiki.winehq.org/Debian
 #
 # We deliberately skip enabling i386 multiarch: accServer.exe is 64-bit and
-# pulling in wine32 + libc6:i386 + a hundred X11 32-bit deps roughly doubles
-# the image size for no benefit. Wine will print a one-time "wine32 missing"
-# warning at first wineboot — harmless for pure-x64 prefixes.
+# pulling in libwine:i386 + libc6:i386 + a hundred X11 32-bit deps roughly
+# doubles the image size for no benefit. Wine will print a one-time
+# "wine32 missing" warning at first wineboot — harmless for pure-x64
+# prefixes (accServer is x64).
+#
+# WineHQ ships `wine` and `wine64` launchers in /opt/wine-stable/bin/, so
+# we PATH-link them into /usr/bin for compatibility with the existing
+# entrypoint + test scripts.
 RUN set -eux; \
+    # Refresh apt with current Debian patch level — the WineHQ packages
+    # depend on the exact gcc-12-base version in stable-updates, not the
+    # one in the original debian:12-slim layer.
     apt-get update; \
+    apt-get upgrade -y; \
     apt-get install -y --no-install-recommends \
-        wine \
-        wine64 \
-        winbind \
+        ca-certificates \
         cabextract \
-        xvfb \
+        gnupg \
         tini \
-        ca-certificates; \
+        winbind \
+        wget \
+        xvfb; \
+    # WineHQ apt source (Debian bookworm channel)
+    mkdir -p /etc/apt/keyrings; \
+    wget -qO /etc/apt/keyrings/winehq-archive.key \
+        https://dl.winehq.org/wine-builds/winehq.key; \
+    wget -qO /etc/apt/sources.list.d/winehq-bookworm.sources \
+        https://dl.winehq.org/wine-builds/debian/dists/bookworm/winehq-bookworm.sources; \
+    # i386 multiarch — winehq-stable metapackage hard-depends on
+    # wine-stable-i386 even for x64-only workloads. Add it grudgingly.
+    dpkg --add-architecture i386; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends winehq-stable; \
     rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*; \
-    printf '#!/bin/sh\nexec /usr/bin/wine "$@"\n' > /usr/bin/wine64; \
+    ln -sf /opt/wine-stable/bin/wine       /usr/bin/wine; \
+    ln -sf /opt/wine-stable/bin/wineboot   /usr/bin/wineboot; \
+    ln -sf /opt/wine-stable/bin/wineserver /usr/bin/wineserver; \
+    # Wine 11 unified `wine` and `wine64` into a single binary; the
+    # `wine64` name is gone upstream. Shim it back so entrypoint.sh and
+    # docs that say `wine64` keep working unchanged.
+    printf '#!/bin/sh\nexec /opt/wine-stable/bin/wine "$@"\n' > /usr/bin/wine64; \
     chmod 0755 /usr/bin/wine64; \
-    # Sanity probe: shim and real binaries both respond.
+    # Sanity probe.
     wine --version; \
     wine64 --version
 

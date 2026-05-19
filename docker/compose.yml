@@ -73,9 +73,11 @@ services:
     # No host port published — the proxy is reachable only on controller-net.
     # If you ever need to debug from the host, add `ports: [ "127.0.0.1:2375:2375" ]`
     # *temporarily* and remove it again.
-    read_only: true
-    tmpfs:
-      - /tmp
+    # NOTE: read_only is NOT set on this service. tecnativa/docker-socket-proxy's
+    # entrypoint regenerates /usr/local/etc/haproxy/haproxy.cfg from env vars at
+    # boot via `sed` against an in-image template; a read-only rootfs blocks the
+    # write, and tmpfs-mounting that dir hides the template. The container has
+    # no other writable surface, so keeping the fs read-write is acceptable.
     security_opt:
       - no-new-privileges:true
 
@@ -92,6 +94,10 @@ services:
       # The Dockerfile uses controller/* and web/* paths internally.
       context: ..
       dockerfile: controller/Dockerfile
+      # Host network during build so apt-get can reach deb.debian.org +
+      # npm can reach registry.npmjs.org. Some sandboxes / corporate
+      # networks block Docker's default bridge from resolving public DNS.
+      network: host
     image: accservercontroller:local
     container_name: acc-controller
     restart: unless-stopped
@@ -107,9 +113,13 @@ services:
       CONTROLLER_PUBLIC_BASE_URL: ${CONTROLLER_PUBLIC_BASE_URL:-}
       # --- Persistence ---------------------------------------------------------
       CONTROLLER_DB_PATH: /var/lib/controller/data/controller.db
-      # --- ACC binary + per-instance config storage (inside container) --------
-      CONTROLLER_ACC_BINARY_PATH: /srv/acc/binary
-      CONTROLLER_ACC_CFG_ROOT: /srv/acc/cfg
+      # --- ACC binary + per-instance config storage --------------------------
+      # CRITICAL: these are bound at the SAME path on host and inside this
+      # container (see volumes below). When the controller asks Docker to
+      # bind-mount cfg/<uuid> into an instance container, the daemon resolves
+      # the path on the HOST — so the controller's view must match.
+      CONTROLLER_ACC_BINARY_PATH: ${ACC_BINARY_HOST_PATH:-/srv/acc/binary}
+      CONTROLLER_ACC_CFG_ROOT: ${ACC_CFG_HOST_PATH:-/srv/acc/cfg}
       # --- Bootstrap admin (empty = skip first-run admin creation) ------------
       CONTROLLER_FIRST_ADMIN_USERNAME: ${CONTROLLER_FIRST_ADMIN_USERNAME:-admin}
       CONTROLLER_FIRST_ADMIN_PASSWORD: ${CONTROLLER_FIRST_ADMIN_PASSWORD:-}
@@ -120,14 +130,14 @@ services:
     volumes:
       # SQLite DB lives here. Survives `docker compose down`, dies on `down -v`.
       - controller-db:/var/lib/controller/data
-      # ACC server binary (accServer.exe + DLLs). Read-only — the controller
-      # never mutates the binary; per-instance state lives in cfg volumes.
-      - acc-binary:/srv/acc/binary:ro
-      # Parent dir under which per-instance cfg volumes are mounted. Individual
-      # acc-cfg-<uuid> volumes are created dynamically by the controller and
-      # do NOT live here directly — this mount lets the controller stage
-      # per-instance files / read logs without going through docker exec.
-      - acc-cfg-shared:/srv/acc/cfg
+      # ACC server binary — host:container at SAME path so the bind specs the
+      # controller emits resolve correctly when the daemon mounts them into
+      # per-instance containers. Read-only.
+      - ${ACC_BINARY_HOST_PATH:-/srv/acc/binary}:${ACC_BINARY_HOST_PATH:-/srv/acc/binary}:ro
+      # Per-instance cfg root — same-path bind for the same reason. Controller
+      # creates subdirs cfg/<uuid> here and bind-mounts each into the matching
+      # instance container at /opt/server/cfg.
+      - ${ACC_CFG_HOST_PATH:-/srv/acc/cfg}:${ACC_CFG_HOST_PATH:-/srv/acc/cfg}
     ports:
       # The single user-facing endpoint. Put a reverse proxy + TLS in front
       # of this for any non-loopback exposure (see README "Security notes").
@@ -151,6 +161,9 @@ volumes:
   # Controller SQLite DB (users, sessions, instance metadata, audit log).
   controller-db:
     driver: local
+  # NOTE: acc-binary and acc-cfg-shared are no longer named volumes —
+  # they're bind mounts at the same path on host and in the controller
+  # (see the controller service `volumes:` block).
   # ACC server binary share. By default this is a managed volume that the host
   # rsyncs into via `docker run --rm -v acc-server-linux_acc-binary:/dst ...`.
   # If you'd rather bind-mount a host directory, see bind-mount-acc-binary.example.yml.

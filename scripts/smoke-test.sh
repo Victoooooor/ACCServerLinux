@@ -221,6 +221,15 @@ else
         echo "CONTROLLER_FIRST_ADMIN_PASSWORD=${ADMIN_PASSWORD}"
         echo "CONTROLLER_HTTP_PORT=${CONTROLLER_PORT}"
         echo "CONTROLLER_LOG_LEVEL=info"
+        # Same-path bind mounts: pick host dirs that exist + are writable by
+        # the controller (uid 1000). Defaults to repo's server/server/ for
+        # the binary and /tmp/acc-cfg-smoke for per-instance cfg subdirs.
+        ACC_BIN="${ACC_BINARY_HOST_PATH:-${REPO_ROOT}/server/server}"
+        ACC_CFG="${ACC_CFG_HOST_PATH:-/tmp/acc-cfg-smoke}"
+        mkdir -p "$ACC_CFG" 2>/dev/null || true
+        chmod 777 "$ACC_CFG" 2>/dev/null || true
+        echo "ACC_BINARY_HOST_PATH=${ACC_BIN}"
+        echo "ACC_CFG_HOST_PATH=${ACC_CFG}"
     } > "$ENV_FILE"
 
     UP_ARGS=(up -d)
@@ -409,7 +418,7 @@ api_delete_instance() {
 
 verify_container_exists() {
     local count
-    count="$(docker ps -a --filter "label=acc-instance=${INSTANCE_ID}" --format '{{.ID}}' | wc -l)"
+    count="$(docker ps -a --filter "label=acc.controller.instance_id=${INSTANCE_ID}" --format '{{.ID}}' | wc -l)"
     [[ "$count" == "1" ]] || { echo "expected 1 container, found $count"; return 1; }
 }
 
@@ -421,25 +430,25 @@ verify_sidecar_exists() {
 
 verify_container_paused() {
     local state
-    state="$(docker ps -a --filter "label=acc-instance=${INSTANCE_ID}" --format '{{.Status}}' | head -n1)"
+    state="$(docker ps -a --filter "label=acc.controller.instance_id=${INSTANCE_ID}" --format '{{.Status}}' | head -n1)"
     [[ "$state" == *"Paused"* ]] || { echo "container not paused: '$state'"; return 1; }
 }
 
 verify_container_running() {
     local state
-    state="$(docker ps -a --filter "label=acc-instance=${INSTANCE_ID}" --format '{{.Status}}' | head -n1)"
+    state="$(docker ps -a --filter "label=acc.controller.instance_id=${INSTANCE_ID}" --format '{{.Status}}' | head -n1)"
     [[ "$state" == Up* ]] || { echo "container not running: '$state'"; return 1; }
 }
 
 verify_container_stopped() {
     local count
-    count="$(docker ps --filter "label=acc-instance=${INSTANCE_ID}" --format '{{.ID}}' | wc -l)"
+    count="$(docker ps --filter "label=acc.controller.instance_id=${INSTANCE_ID}" --format '{{.ID}}' | wc -l)"
     [[ "$count" == "0" ]] || { echo "container still running"; return 1; }
 }
 
 verify_container_gone() {
     local count
-    count="$(docker ps -a --filter "label=acc-instance=${INSTANCE_ID}" --format '{{.ID}}' | wc -l)"
+    count="$(docker ps -a --filter "label=acc.controller.instance_id=${INSTANCE_ID}" --format '{{.ID}}' | wc -l)"
     [[ "$count" == "0" ]] || { echo "container still exists"; return 1; }
 }
 
@@ -456,6 +465,9 @@ else
     step "login"             api_login
     step "api-me"            api_me
     if step "create-instance"  api_create_instance; then
+        # step() runs in $() subshell, so INSTANCE_ID set inside api_create_instance
+        # doesn't propagate back. Re-extract from the response file in parent scope.
+        INSTANCE_ID="$(grep -oE '"id":"[^"]+"' /tmp/acc-smoke-create.json | head -n1 | sed 's/.*"id":"//;s/"$//')"
         step "verify-acc-container" verify_container_exists  || true
         step "verify-sidecar"       verify_sidecar_exists    || true
         step "start-instance"       api_post_action start    || true

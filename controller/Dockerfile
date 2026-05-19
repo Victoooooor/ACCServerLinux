@@ -46,8 +46,11 @@ COPY controller/src ./src
 COPY controller/tests ./tests
 COPY controller/migrations ./migrations
 
-RUN --mount=type=cache,target=/ccache \
-    cmake -S . -B build -G Ninja \
+# Note: --mount=type=cache requires BuildKit. Skipping it keeps the
+# Dockerfile compatible with legacy `docker build` / older compose
+# wrappers; ccache layer benefit is marginal vs Docker layer cache
+# on this image.
+RUN cmake -S . -B build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DCONTROLLER_BUILD_TESTS=OFF \
  && cmake --build build --target controller -j"$(nproc)" \
@@ -93,8 +96,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && mkdir -p /var/lib/controller/static \
                 /var/lib/controller/data \
                 /usr/local/share/controller \
+                /srv/acc/binary \
+                /srv/acc/cfg \
     && chown -R controller:controller /var/lib/controller \
-    && chown -R controller:controller /usr/local/share/controller
+    && chown -R controller:controller /usr/local/share/controller \
+    && chown -R controller:controller /srv/acc
 
 # Controller binary
 COPY --from=cpp-builder /src/build/controller /usr/local/bin/controller

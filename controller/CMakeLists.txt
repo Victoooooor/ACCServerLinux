@@ -87,6 +87,16 @@ find_package(OpenSSL REQUIRED)
 find_package(ZLIB REQUIRED)
 find_package(SQLite3 REQUIRED)
 
+# CMake < 3.25's FindSQLite3 doesn't export the SQLite3::SQLite3 target.
+# Debian 12 ships cmake 3.25 but its module is patched inconsistently;
+# create the alias defensively so subdirs can link the modern name.
+if(SQLite3_FOUND AND NOT TARGET SQLite3::SQLite3)
+    add_library(SQLite3::SQLite3 INTERFACE IMPORTED)
+    set_target_properties(SQLite3::SQLite3 PROPERTIES
+        INTERFACE_INCLUDE_DIRECTORIES "${SQLite3_INCLUDE_DIRS}"
+        INTERFACE_LINK_LIBRARIES      "${SQLite3_LIBRARIES}")
+endif()
+
 # jsoncpp ships either as a CMake config package or via pkg-config.
 find_package(jsoncpp CONFIG QUIET)
 if(NOT jsoncpp_FOUND)

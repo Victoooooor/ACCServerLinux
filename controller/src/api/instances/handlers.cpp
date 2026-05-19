@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MIT
-
 #include "api/instances/handlers.hpp"
 
 #include "api/instances/dto.hpp"
@@ -181,7 +180,7 @@ drogon::Task<drogon::HttpResponsePtr> doCreate(
         }
         LOG_WARN << "create instance: " << ex.what();
         co_return makeError(drogon::k500InternalServerError,
-                            "could not create instance");
+                            std::string{"could not create instance: "} + ex.what());
     }
 }
 

@@ -61,7 +61,12 @@ RUN set -eux; \
     wget -qO /etc/apt/sources.list.d/winehq-bookworm.sources \
         https://dl.winehq.org/wine-builds/debian/dists/bookworm/winehq-bookworm.sources; \
     # i386 multiarch — winehq-stable metapackage hard-depends on
-    # wine-stable-i386 even for x64-only workloads. Add it grudgingly.
+    # wine-stable-i386 even for x64-only workloads. We tried installing
+    # wine-stable-amd64 in isolation: it provides only the loader at
+    # /opt/wine-stable/lib/wine/x86_64-unix/wine; no `wineserver`, no
+    # `bin/wine` launcher script, no `wineboot`. WineHQ ships those in
+    # the i386 package on purpose (multilib support gluing PE32 + PE64
+    # code paths). Multiarch adds ~200MB but is the only supported path.
     dpkg --add-architecture i386; \
     apt-get update; \
     apt-get install -y --no-install-recommends winehq-stable; \

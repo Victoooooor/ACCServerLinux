@@ -55,6 +55,7 @@ export type CreateInstanceRequest = {
   name: string
   config: InstanceConfig
   idleTimeoutSeconds?: number
+  pollRateSeconds?: number
 }
 
 export type UpdateConfigRequest = {

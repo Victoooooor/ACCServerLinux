@@ -19,6 +19,7 @@ export default function CreateInstancePage(): React.ReactElement {
       createInstance({
         name: values.name,
         idleTimeoutSeconds: values.idleTimeoutSeconds,
+        pollRateSeconds: values.pollRateSeconds,
         // Re-parse through the schema so zod fills any defaulted fields
         // (configVersion: 1, etc) the user never touched.
         config: InstanceSchema.parse(values.config),

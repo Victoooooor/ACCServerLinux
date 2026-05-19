@@ -77,6 +77,15 @@ const FormSchema = z.object({
     .min(0)
     .max(604800)
     .optional(),
+  // Wake-from-paused latency = lazytainer's pcap poll interval. ACC
+  // client connect timeout is ~10-15s, so default 5s keeps the first
+  // attempt safely inside that window. Backend caps at [1, 300].
+  pollRateSeconds: z
+    .number()
+    .int()
+    .min(1)
+    .max(300)
+    .optional(),
   config: InstanceSchema,
 })
 
@@ -113,6 +122,7 @@ export default function InstanceConfigForm({
       initialValues ?? {
         name: '',
         idleTimeoutSeconds: 1800,
+        pollRateSeconds: 5,
         config: defaultInstanceConfig(),
       },
   })
@@ -459,9 +469,18 @@ function GeneralTab({ form, lockMetadata }: { form: FormType; lockMetadata: bool
         form={form}
         name="idleTimeoutSeconds"
         label="Idle timeout (seconds)"
-        hint="Pause the container after this many seconds of inactivity. 0 disables auto-pause."
+        hint="Pause the container after this many seconds of inactivity. 0 disables auto-pause. Default 1800 (30 min)."
         min={0}
         max={604800}
+        disabled={lockMetadata}
+      />
+      <NumberField
+        form={form}
+        name="pollRateSeconds"
+        label="Wake poll interval (seconds)"
+        hint="How often the sidecar samples packet counters; also the upper bound on wake-from-paused latency. ACC's client connect timeout is ~10-15s — keep this ≤ 8s so the first connect attempt succeeds. Range 1-300."
+        min={1}
+        max={300}
         disabled={lockMetadata}
       />
     </div>

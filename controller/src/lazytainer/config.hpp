@@ -62,9 +62,17 @@ struct SidecarConfig {
     // background scans from holding an instance awake.
     int minPacketThreshold{5};
 
-    // How often lazytainer samples the packet counters. 60s is a
-    // reasonable balance between responsiveness and CPU on dense hosts.
-    std::chrono::seconds pollRate{std::chrono::seconds{60}};
+    // How often lazytainer samples the packet counters. This is the
+    // upper bound on wake-from-paused latency: a driver's join packet
+    // hits eno2, but the unpause() doesn't fire until the next poll.
+    //
+    // ACC client's connect timeout is ~10-15s. Default 5s gives a
+    // comfortable margin so the FIRST connect attempt succeeds without
+    // the driver seeing "server timed out" — they hit "Join", brief
+    // wait, race. Higher value = lower CPU on dense hosts but worse
+    // first-connect UX. UI exposes this so per-instance tuning is
+    // possible.
+    std::chrono::seconds pollRate{std::chrono::seconds{5}};
 };
 
 }  // namespace acc::lazytainer

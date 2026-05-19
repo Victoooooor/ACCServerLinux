@@ -258,8 +258,11 @@ TEST(SidecarBuildSpecTest, MinPacketThresholdCustomFlowsThrough)
               "250");
 }
 
-TEST(SidecarBuildSpecTest, PollRateDefault60Seconds)
+TEST(SidecarBuildSpecTest, PollRateDefault5Seconds)
 {
+    // Default lowered from upstream's 60s to 5s so a driver's first
+    // connect attempt lands inside ACC's ~10-15s client timeout. See
+    // SidecarConfig::pollRate comment for the rationale.
     auto client = makeUnusedClient();
     SidecarManager m{client, "img:test"};
 
@@ -267,7 +270,7 @@ TEST(SidecarBuildSpecTest, PollRateDefault60Seconds)
     EXPECT_EQ(labelOrEmpty(
                   spec,
                   "lazytainer.group.11111111-2222-3333-4444-555555555555.pollRate"),
-              "60");
+              "5");
 }
 
 TEST(SidecarBuildSpecTest, PollRateCustomFlowsThroughAsSeconds)

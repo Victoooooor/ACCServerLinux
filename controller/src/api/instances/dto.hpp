@@ -42,10 +42,16 @@ namespace acc::api::instances {
 //
 // `idleTimeoutSeconds` overrides the lazytainer sidecar's default 1800s.
 // nullopt -> use the architecture-default (30 minutes).
+//
+// `pollRateSeconds` overrides how often the sidecar samples packet
+// counters; it's also the upper bound on wake-from-paused latency.
+// Default 5s (in SidecarConfig::pollRate) keeps a driver's first
+// connect attempt well within ACC's 10-15s client timeout.
 struct CreateInstanceRequest {
     std::string                     name;
     acc::instance::InstanceConfig   config;
     std::optional<int>              idleTimeoutSeconds;
+    std::optional<int>              pollRateSeconds;
 
     [[nodiscard]] Json::Value toJson() const;
     [[nodiscard]] static CreateInstanceRequest fromJson(const Json::Value& v);

@@ -69,6 +69,11 @@ Json::Value CreateInstanceRequest::toJson() const
     } else {
         j["idleTimeoutSeconds"] = Json::Value();   // explicit null
     }
+    if (pollRateSeconds.has_value()) {
+        j["pollRateSeconds"] = *pollRateSeconds;
+    } else {
+        j["pollRateSeconds"] = Json::Value();
+    }
     return j;
 }
 
@@ -125,6 +130,21 @@ CreateInstanceRequest CreateInstanceRequest::fromJson(const Json::Value& v)
             fail("idleTimeoutSeconds", "must be in [0, 604800]");
         }
         req.idleTimeoutSeconds = static_cast<int>(raw);
+    }
+
+    if (v.isMember("pollRateSeconds") && !v["pollRateSeconds"].isNull()) {
+        if (!v["pollRateSeconds"].isIntegral()) {
+            fail("pollRateSeconds", "expected integer");
+        }
+        const auto raw = v["pollRateSeconds"].asInt64();
+        // 1s floor — anything lower wastes CPU on dense hosts without
+        // measurable UX gain (ACC's connect retry is per ~2s).
+        // 300s ceiling — beyond that, every first-driver connect would
+        // time out before the wake fires.
+        if (raw < 1 || raw > 300) {
+            fail("pollRateSeconds", "must be in [1, 300]");
+        }
+        req.pollRateSeconds = static_cast<int>(raw);
     }
 
     return req;

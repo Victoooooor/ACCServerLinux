@@ -395,6 +395,10 @@ drogon::Task<InstanceDetail> InstanceService::create(
                 scfg.inactiveTimeout =
                     std::chrono::seconds{*req.idleTimeoutSeconds};
             }
+            if (req.pollRateSeconds.has_value()) {
+                scfg.pollRate =
+                    std::chrono::seconds{*req.pollRateSeconds};
+            }
             sidecarId = co_await deps_.sidecar->spawn(scfg);
         } catch (...) {
             failure = std::current_exception();

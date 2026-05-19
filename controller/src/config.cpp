@@ -157,6 +157,10 @@ ControllerConfig loadConfigFromEnv()
         }
     }
 
+    if (auto v = env("CONTROLLER_HOST_NETIFACE"); !v.empty()) {
+        c.hostNetInterface = trim(std::move(v));
+    }
+
     // Cookie hardening defaults:
     //   1. Explicit override via CONTROLLER_SECURE_COOKIE wins.
     //   2. CONTROLLER_PUBLIC_BASE_URL=http://... → Secure=false (HTTP only;

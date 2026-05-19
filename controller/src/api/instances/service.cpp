@@ -390,6 +390,7 @@ drogon::Task<InstanceDetail> InstanceService::create(
             scfg.udpPort           = udpPort;
             scfg.tcpPort           = tcpPort;
             scfg.targetContainerId = containerId;
+            scfg.netInterface      = deps_.hostNetInterface;
             if (req.idleTimeoutSeconds.has_value()) {
                 scfg.inactiveTimeout =
                     std::chrono::seconds{*req.idleTimeoutSeconds};

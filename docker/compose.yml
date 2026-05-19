@@ -136,6 +136,11 @@ services:
       CONTROLLER_LOG_LEVEL: ${CONTROLLER_LOG_LEVEL:-info}
       # --- Auto-pause defaults -------------------------------------------------
       CONTROLLER_IDLE_TIMEOUT_SECONDS: ${CONTROLLER_IDLE_TIMEOUT_SECONDS:-1800}
+      # Name of the host's primary NIC. lazytainer sidecars sniff packet
+      # counters here to drive wake-on-traffic. Most cloud VMs name this
+      # `eth0`; bare-metal hosts often use `eno1` / `enp*`. Find yours with:
+      #   ip route get 8.8.8.8 | awk '/dev/ {print $5; exit}'
+      CONTROLLER_HOST_NETIFACE: ${CONTROLLER_HOST_NETIFACE:-eth0}
     volumes:
       # SQLite DB lives here. Survives `docker compose down`, dies on `down -v`.
       - controller-db:/var/lib/controller/data

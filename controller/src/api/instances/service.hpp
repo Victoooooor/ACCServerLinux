@@ -181,6 +181,14 @@ struct ServiceDeps {
     // Base port for allocation. Architecture default 9231.
     int basePort{9231};
 
+    // Name of the HOST network interface lazytainer sidecars should
+    // listen on (via libpcap counter) to detect wake-on-traffic. Set
+    // from CONTROLLER_HOST_NETIFACE env. Default `eth0` because that's
+    // what most cloud VMs name their primary NIC; on bare-metal Arch /
+    // modern systemd hosts it'll usually be `eno1` / `enp*` / etc.
+    // (run `ip route get 8.8.8.8` on the host to see the default).
+    std::string hostNetInterface{"eth0"};
+
     // Clock function (epoch-second now). Defaults to system clock; tests
     // pin to a known value for deterministic created_at / updated_at.
     std::function<std::int64_t()> now;

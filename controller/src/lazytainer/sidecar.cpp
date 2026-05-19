@@ -117,6 +117,13 @@ acc::docker::ContainerCreateSpec SidecarManager::buildSpec(
         "VERBOSE=true",
         "IPV6_DISABLED=true",
         "DOCKER_HOST=tcp://127.0.0.1:2375",
+        // LAZYTAINER_SELF_NAME bypasses the os.Hostname()-based self-
+        // discovery that doesn't work under --network=host. Set to the
+        // container's name we picked above so the patched lazytainer
+        // can find itself in `docker containers list` output without
+        // depending on the (incorrect) hostname. See sidecar.hpp's
+        // imageRef comment + docs/known-issues.md.
+        std::string{"LAZYTAINER_SELF_NAME="} + spec.name,
     };
 
     // ---- Labels ----

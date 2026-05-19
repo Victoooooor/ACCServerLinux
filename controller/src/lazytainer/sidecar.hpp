@@ -36,12 +36,18 @@ namespace acc::lazytainer {
 
 class SidecarManager {
 public:
-    // Default image ref points at the upstream lazytainer container. The
-    // controller will typically pin a specific digest in production —
-    // pass that here.
+    // Default image ref points at acc-lazytainer:latest — our local fork
+    // of vmorganp/Lazytainer with a small patch (in lazytainer-fork/)
+    // that honors LAZYTAINER_SELF_NAME env so self-discovery works under
+    // --network=host. Upstream relies on os.Hostname()-matches-container-
+    // short-id which breaks because Docker sets the container's hostname
+    // to the HOST's hostname in host-network mode. See docs/known-issues.md
+    // and SidecarManager::buildSpec for the matching env wiring.
+    //
+    // Build from this repo: `cd lazytainer-fork && docker build -t acc-lazytainer:latest .`
     explicit SidecarManager(
         acc::docker::Client& docker,
-        std::string          imageRef = "ghcr.io/vmorganp/lazytainer:main");
+        std::string          imageRef = "acc-lazytainer:latest");
 
     // Non-copyable, non-movable: the manager holds a Client& reference,
     // so moving it would invalidate the bound docker_ in callers.

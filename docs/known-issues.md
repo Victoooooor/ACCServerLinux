@@ -1,6 +1,6 @@
 # Known Issues
 
-## ⚠ Lazytainer auto-pause is BROKEN under `--network=host`
+## ✅ RESOLVED — Lazytainer auto-pause under `--network=host`
 
 **Symptom.** Sidecar `lazytainer-<uuid>` is in restart loop with:
 ```
@@ -32,19 +32,26 @@ On a bridge network it sees the container's `veth*`, not the host's
 eth0, it cannot detect wake-on-traffic, which defeats the entire
 purpose of the sidecar.
 
-**Workarounds (none landed).**
-- Fork lazytainer to add an env-based self-identification override.
-  Smallest patch (~10 lines) — probably the right path.
-- Replace lazytainer with a small custom daemon that reads
-  `/sys/class/net/eth0/statistics/{rx,tx}_bytes` + calls Docker pause
-  API via socket-proxy.
-- Drop wake-on-traffic entirely; rely on manual pause/wake from the
-  controller UI.
+**Fix (landed).** Forked lazytainer + added env-based self-discovery
+override. Source vendored in `lazytainer-fork/`; image built as
+`acc-lazytainer:latest`. SidecarManager passes
+`LAZYTAINER_SELF_NAME=<container_name>` at create time. Also added
+`CONTROLLER_HOST_NETIFACE` env so the operator can name the host's
+primary NIC (most cloud VMs use `eth0`; bare-metal Arch was `eno2` on
+the dev rig).
 
-**Practical impact today.** Instances stay running forever (or until
-`docker stop` / API stop). Per the audit, accServer.exe baseline CPU
-is ~5-15% per instance. Not catastrophic, but defeats the auto-cost-
-savings story from the architecture doc.
+Verified: sidecar `Up`, restarts=0, log shows
+`netInterface:eno2 ports:[9231 9232] sleepMethod:pause` and
+"0 received out of 5 packets needed to restart container" (pcap
+counter on eno2 wired and counting). Will auto-pause the paired ACC
+instance after `inactiveTimeout` (default 1800s) with no traffic;
+on inbound packet, unpauses.
+
+**Build the patched image whenever you bump the controller:**
+```sh
+cd lazytainer-fork
+docker build -t acc-lazytainer:latest .
+```
 
 ---
 

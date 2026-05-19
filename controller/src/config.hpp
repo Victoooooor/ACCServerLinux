@@ -70,6 +70,13 @@ struct ControllerConfig {
     // Default lazytainer inactiveTimeout for newly-spawned instances.
     int idleTimeoutSeconds{1800};
 
+    // Name of the HOST network interface the lazytainer sidecar listens
+    // on. From CONTROLLER_HOST_NETIFACE. Default `eth0` (typical cloud
+    // VM); set explicitly on bare-metal hosts where the primary NIC is
+    // `eno1` / `enp*` / etc. Determine on the host via:
+    //   ip route get 8.8.8.8 | awk '/dev/ {print $5; exit}'
+    std::string hostNetInterface{"eth0"};
+
     // ---- Cookie hardening ----------------------------------------------
     // If true, auth/endpoints sets the `Secure` attribute on the session
     // cookie. We default to false ONLY when the listener is bound to

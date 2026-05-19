@@ -39,5 +39,6 @@ volumes/
 checkpoints/
 
 # emacs autosave / lockfiles
-#*#
-.#*
+# (leading '#' must be escaped — gitignore treats unescaped '#' as a comment marker)
+\#*\#
+.\#*

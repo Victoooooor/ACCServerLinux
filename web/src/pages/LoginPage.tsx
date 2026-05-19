@@ -30,9 +30,17 @@ import { login as loginApi } from '@/api/auth'
 import { ApiError } from '@/api/client'
 import { useAuthStore } from '@/stores/authStore'
 
+// Belt + suspenders: set `error` on both the type guard AND `.min()` so zod 4
+// surfaces "Required" instead of falling back to "Invalid input" (the latter
+// fires when the resolver presents `undefined` for an empty field).
 const loginSchema = z.object({
-  username: z.string().min(1, 'Required'),
-  password: z.string().min(1, 'Required'),
+  username: z
+    .string({ error: 'Required' })
+    .trim()
+    .min(1, { error: 'Required' }),
+  password: z
+    .string({ error: 'Required' })
+    .min(1, { error: 'Required' }),
 })
 
 type LoginInput = z.infer<typeof loginSchema>

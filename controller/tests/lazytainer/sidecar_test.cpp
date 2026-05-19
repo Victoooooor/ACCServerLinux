@@ -109,14 +109,19 @@ TEST(SidecarBuildSpecTest, NameIsUniquePerInstance)
 // Labels — the heart of the integration with lazytainer
 // =========================================================================
 
-TEST(SidecarBuildSpecTest, GroupLabelMatchesInstanceId)
+TEST(SidecarBuildSpecTest, SidecarOmitsBareGroupLabel)
 {
+    // CRITICAL: the bare `lazytainer.group=<id>` label must NEVER appear
+    // on the sidecar container itself — only on the target ACC instance.
+    // If the sidecar carried it too, lazytainer's getContainers() filter
+    // would return both, and the pause loop would freeze the sidecar
+    // FIRST (iterates in arbitrary order), leaving the ACC instance
+    // running while the sidecar can no longer wake it.
     auto client = makeUnusedClient();
     SidecarManager m{client, "img:test"};
 
     auto spec = m.buildSpec(makeBaseCfg());
-    EXPECT_EQ(labelOrEmpty(spec, "lazytainer.group"),
-              "11111111-2222-3333-4444-555555555555");
+    EXPECT_EQ(labelOrEmpty(spec, "lazytainer.group"), "");
 }
 
 TEST(SidecarBuildSpecTest, PortsLabelEncodesUdpThenTcp)
@@ -287,15 +292,20 @@ TEST(SidecarBuildSpecTest, PollRateCustomFlowsThroughAsSeconds)
               "15");
 }
 
-TEST(SidecarBuildSpecTest, EmitsExactlySevenLabels)
+TEST(SidecarBuildSpecTest, EmitsExactlySixLabels)
 {
     // Defensive: if someone adds a label they MUST add a test for it
     // above. Number bump in this assertion forces the conversation.
+    //
+    // Six (was seven): the bare `lazytainer.group=<id>` label was
+    // removed because lazytainer's getContainers() would otherwise
+    // include the sidecar in its own pause-target list. See
+    // SidecarBuildSpecTest::SidecarOmitsBareGroupLabel.
     auto client = makeUnusedClient();
     SidecarManager m{client, "img:test"};
 
     auto spec = m.buildSpec(makeBaseCfg());
-    EXPECT_EQ(spec.labels.size(), 7u);
+    EXPECT_EQ(spec.labels.size(), 6u);
 }
 
 TEST(SidecarBuildSpecTest, AllPerInstanceLabelsScopedByInstanceId)

@@ -127,15 +127,22 @@ acc::docker::ContainerCreateSpec SidecarManager::buildSpec(
     };
 
     // ---- Labels ----
-    // Lazytainer groups containers by the `lazytainer.group` label, then
-    // reads its per-group settings from `lazytainer.group.<id>.<knob>`
-    // labels on the SAME sidecar container (NOT on the target). The ACC
-    // instance container must independently carry
-    // `lazytainer.group=<instanceId>` so lazytainer can locate it as the
-    // pause target — that's the caller's responsibility (see sidecar.hpp).
+    // Lazytainer reads its OWN labels for per-group `lazytainer.group.
+    // <id>.<knob>` config, then finds the PAUSE TARGETS by listing
+    // containers whose `lazytainer.group` label matches the group name.
+    //
+    // CRITICAL: the sidecar itself MUST NOT carry the bare
+    // `lazytainer.group=<instanceId>` label. If it does, lazytainer
+    // includes the sidecar in the target list and pauses it first,
+    // freezing itself before it can pause the actual ACC instance.
+    // Observed: sidecar status=paused, ACC instance still running. The
+    // ACC instance carries that label on its own (set by service.cpp);
+    // that's the only place it belongs.
+    //
+    // Self-discovery for THIS container uses the LAZYTAINER_SELF_NAME
+    // env var (handled by our lazytainer-fork patch) — see sidecar.hpp.
     const auto p = groupPrefix(cfg.instanceId);
     spec.labels = {
-        {"lazytainer.group",              cfg.instanceId},
         {p + ".ports",                    portsLabel(cfg.udpPort, cfg.tcpPort)},
         {p + ".netInterface",             cfg.netInterface},
         {p + ".sleepMethod",              "pause"},

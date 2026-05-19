@@ -2,15 +2,21 @@
 #
 # ACC controller — multi-stage build.
 #
-# Stage 1 (builder): debian:12 + build tools + Drogon deps.
-#                    Drogon itself is vendored via FetchContent.
-# Stage 2 (runtime): debian:12-slim + only required shared libs.
-#                    Non-root user (1000:1000). Stripped binary.
+# Stage 1 (cpp-builder): debian:12 + build tools + Drogon deps.
+#                        Drogon itself is vendored via FetchContent.
+# Stage 2 (web-builder): node:20-alpine builds the React SPA from web/.
+# Stage 3 (runtime):     debian:12-slim + only required shared libs +
+#                        controller binary + migrations + SPA dist.
+#                        Non-root user (1000:1000). Stripped binary.
+#
+# Build context: repo root (../ from this file's dir), so both
+# `controller/` and `web/` are reachable. The compose stack sets
+# `build.context: ..` to match.
 
 ############################
-# Stage 1 — build
+# Stage 1 — C++ build
 ############################
-FROM debian:12 AS builder
+FROM debian:12 AS cpp-builder
 
 ENV DEBIAN_FRONTEND=noninteractive \
     CCACHE_DIR=/ccache
@@ -27,6 +33,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libjsoncpp-dev \
         libsqlite3-dev \
         libssl-dev \
+        liboath-dev \
         ninja-build \
         pkg-config \
         uuid-dev \
@@ -34,10 +41,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
-COPY CMakeLists.txt ./
-COPY src ./src
-COPY tests ./tests
-COPY migrations ./migrations
+COPY controller/CMakeLists.txt ./
+COPY controller/src ./src
+COPY controller/tests ./tests
+COPY controller/migrations ./migrations
 
 RUN --mount=type=cache,target=/ccache \
     cmake -S . -B build -G Ninja \
@@ -47,7 +54,22 @@ RUN --mount=type=cache,target=/ccache \
  && strip build/controller
 
 ############################
-# Stage 2 — runtime
+# Stage 2 — SPA build
+############################
+FROM node:20-alpine AS web-builder
+
+WORKDIR /web
+
+# Install deps first (cached layer)
+COPY web/package.json web/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+
+# Then sources, then build
+COPY web/ ./
+RUN npm run build
+
+############################
+# Stage 3 — runtime
 ############################
 FROM debian:12-slim AS runtime
 
@@ -59,6 +81,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libbrotli1 \
         libc-ares2 \
         libjsoncpp25 \
+        liboath0 \
         libsqlite3-0 \
         libssl3 \
         libuuid1 \
@@ -73,21 +96,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && chown -R controller:controller /var/lib/controller \
     && chown -R controller:controller /usr/local/share/controller
 
-COPY --from=builder /src/build/controller /usr/local/bin/controller
+# Controller binary
+COPY --from=cpp-builder /src/build/controller /usr/local/bin/controller
 
 # Schema migrations — the binary reads from this path on startup. Kept under
 # /usr/local/share so it lives in the image, not on the writable data volume.
-COPY --from=builder /src/migrations /usr/local/share/controller/migrations
+COPY --from=cpp-builder /src/migrations /usr/local/share/controller/migrations
 
-# Note: the SPA bundle (web/dist) is intentionally NOT copied here. The web/
-# tree lives in a separate top-level directory and is currently not part of
-# this multi-stage build. To ship the SPA, either:
-#   (a) Add a third stage that runs `npm ci && npm run build` in /web and
-#       copies the resulting dist/ into /var/lib/controller/static, OR
-#   (b) Build the SPA out-of-band and bind-mount it over /var/lib/controller/static.
-# Until then, the controller serves a placeholder index.html via the SPA
-# fallback handler (see src/wiring/spa_fallback.cpp); REST + WS endpoints
-# remain fully functional.
+# React SPA bundle, built in the web-builder stage. The controller serves
+# these statically at / (with SPA fallback to index.html for client-side
+# routes), per src/wiring/spa_fallback.cpp.
+COPY --from=web-builder --chown=controller:controller \
+     /web/dist /var/lib/controller/static
 
 USER controller:controller
 WORKDIR /var/lib/controller

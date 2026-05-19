@@ -88,8 +88,10 @@ services:
   # ---------------------------------------------------------------------------
   controller:
     build:
-      context: ../controller
-      dockerfile: Dockerfile
+      # Context = repo root so the build can see both controller/ and web/.
+      # The Dockerfile uses controller/* and web/* paths internally.
+      context: ..
+      dockerfile: controller/Dockerfile
     image: accservercontroller:local
     container_name: acc-controller
     restart: unless-stopped

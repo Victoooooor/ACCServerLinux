@@ -157,11 +157,25 @@ ControllerConfig loadConfigFromEnv()
         }
     }
 
-    // Cookie hardening: a non-loopback bind on plain HTTP is the production
-    // signal. We default to Secure=true unless we're certain we're on dev
-    // loopback. Operators terminating TLS at a reverse proxy in front of
-    // the controller get the right behaviour by default.
-    c.secureCookie = !isLoopback(c.listenHost);
+    // Cookie hardening defaults:
+    //   1. Explicit override via CONTROLLER_SECURE_COOKIE wins.
+    //   2. CONTROLLER_PUBLIC_BASE_URL=http://... → Secure=false (HTTP only;
+    //      browsers drop Secure cookies on plain HTTP regardless of host).
+    //   3. Loopback bind → Secure=false (dev).
+    //   4. Otherwise Secure=true (assume reverse proxy terminates TLS).
+    if (auto overrideRaw = env("CONTROLLER_SECURE_COOKIE"); !overrideRaw.empty()) {
+        std::string lower = overrideRaw;
+        std::transform(lower.begin(), lower.end(), lower.begin(),
+                       [](unsigned char ch) {
+                           return static_cast<char>(std::tolower(ch));
+                       });
+        c.secureCookie =
+            !(lower == "0" || lower == "false" || lower == "no" || lower == "off");
+    } else if (c.publicBaseUrl.rfind("http://", 0) == 0) {
+        c.secureCookie = false;
+    } else {
+        c.secureCookie = !isLoopback(c.listenHost);
+    }
 
     return c;
 }

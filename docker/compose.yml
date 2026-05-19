@@ -123,6 +123,12 @@ services:
       # --- Bootstrap admin (empty = skip first-run admin creation) ------------
       CONTROLLER_FIRST_ADMIN_USERNAME: ${CONTROLLER_FIRST_ADMIN_USERNAME:-admin}
       CONTROLLER_FIRST_ADMIN_PASSWORD: ${CONTROLLER_FIRST_ADMIN_PASSWORD:-}
+      # --- Cookie hardening ----------------------------------------------------
+      # `true` (default) sets Secure on session cookies — required when the
+      # controller is reached over HTTPS through a reverse proxy. Browsers
+      # silently drop Secure cookies over plain HTTP, so set this to `false`
+      # for localhost-only HTTP testing.
+      CONTROLLER_SECURE_COOKIE: ${CONTROLLER_SECURE_COOKIE:-true}
       # --- Logging -------------------------------------------------------------
       CONTROLLER_LOG_LEVEL: ${CONTROLLER_LOG_LEVEL:-info}
       # --- Auto-pause defaults -------------------------------------------------

@@ -47,6 +47,14 @@ struct InstanceRow {
     std::string                configDir;
     std::optional<int64_t>     ownerUserId;
 
+    // Bearer token the per-instance lazytainer sidecar must include
+    // in `X-Lazytainer-Token` when it POSTs the /api/internal/*
+    // pause/wake callback. Generated at instance create time;
+    // rotated on every recreate. NULL on rows created before
+    // migration 0002 — handler accepts NULL-tokened rows without
+    // header for backward compat with pre-0002 sidecars.
+    std::optional<std::string> internalToken;
+
     friend bool operator==(const InstanceRow&,
                            const InstanceRow&) = default;
 };

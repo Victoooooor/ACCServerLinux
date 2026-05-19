@@ -171,6 +171,11 @@ public:
     };
     std::vector<Call> calls;
 
+    // Last cfg passed to spawn(). Lets tests assert callbackToken /
+    // callback URL plumbing without parsing through the env vector the
+    // real SidecarManager would emit.
+    std::optional<acc::lazytainer::SidecarConfig> lastSpawnCfg;
+
     std::function<std::string(const acc::lazytainer::SidecarConfig&)> spawnImpl =
         [](const acc::lazytainer::SidecarConfig& cfg) {
             return std::string{"sidecar-"} + cfg.instanceId;
@@ -180,6 +185,7 @@ public:
         const acc::lazytainer::SidecarConfig& cfg) override
     {
         calls.push_back({"spawn", cfg.instanceId});
+        lastSpawnCfg = cfg;
         co_return spawnImpl(cfg);
     }
     drogon::Task<void> destroy(std::string_view sidecarId) override
@@ -325,6 +331,106 @@ TEST_F(InstanceServiceTest, CreateRefusesEmptyServerName)
     EXPECT_THROW({
         drogon::sync_wait(service_->create(req, ownerId_));
     }, InstanceConflictError);
+}
+
+TEST_F(InstanceServiceTest, CreateGeneratesInternalTokenAndPlumbsToSidecar)
+{
+    // Default deps_.controllerInternalUrl ("http://127.0.0.1:8080") gets
+    // the callback path activated, which is the only condition under
+    // which we expect a token to be emitted.
+    auto detail = drogon::sync_wait(
+        service_->create(makeRequest("with-token"), ownerId_));
+
+    // Row carries a token (64 hex chars from generateCallbackToken()).
+    auto row = acc::db::findInstanceById(*conn_, detail.summary.id);
+    ASSERT_TRUE(row.has_value());
+    ASSERT_TRUE(row->internalToken.has_value());
+    EXPECT_EQ(row->internalToken->size(), 64u);
+    for (char c : *row->internalToken) {
+        EXPECT_TRUE((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))
+            << "non-hex char in token: " << c;
+    }
+
+    // Sidecar received the same token + the matching callback URLs.
+    ASSERT_TRUE(fake_sidecar_->lastSpawnCfg.has_value());
+    EXPECT_EQ(fake_sidecar_->lastSpawnCfg->callbackToken,
+              *row->internalToken);
+    EXPECT_NE(fake_sidecar_->lastSpawnCfg->pauseCallbackUrl.find(
+                  "/api/internal/instances/"), std::string::npos);
+    EXPECT_NE(fake_sidecar_->lastSpawnCfg->wakeCallbackUrl.find(
+                  "/api/internal/instances/"), std::string::npos);
+}
+
+TEST_F(InstanceServiceTest, CreateOmitsTokenWhenCallbackUrlDisabled)
+{
+    // Empty controllerInternalUrl disables the callback path; we still
+    // generate a token at the DB layer (rotation hygiene) but the
+    // sidecar cfg should NOT carry callback URLs nor token (the env
+    // would point a token at a non-existent endpoint).
+    deps_.controllerInternalUrl = "";
+    service_ = std::make_unique<InstanceService>(deps_);
+
+    auto detail = drogon::sync_wait(
+        service_->create(makeRequest("no-callback"), ownerId_));
+
+    ASSERT_TRUE(fake_sidecar_->lastSpawnCfg.has_value());
+    EXPECT_TRUE(fake_sidecar_->lastSpawnCfg->callbackToken.empty());
+    EXPECT_TRUE(fake_sidecar_->lastSpawnCfg->pauseCallbackUrl.empty());
+    EXPECT_TRUE(fake_sidecar_->lastSpawnCfg->wakeCallbackUrl.empty());
+    // Row still stores the token — keeps the DB schema consistent and
+    // lets a future callback-enabled redeploy use the existing row.
+    auto row = acc::db::findInstanceById(*conn_, detail.summary.id);
+    ASSERT_TRUE(row.has_value());
+    EXPECT_TRUE(row->internalToken.has_value());
+    EXPECT_EQ(row->internalToken->size(), 64u);
+}
+
+TEST_F(InstanceServiceTest, GetInternalTokenReturnsStoredValue)
+{
+    auto detail = drogon::sync_wait(
+        service_->create(makeRequest("token-lookup"), ownerId_));
+
+    auto opt = service_->getInternalToken(detail.summary.id);
+    ASSERT_TRUE(opt.has_value());
+    EXPECT_FALSE(opt->empty());
+    EXPECT_EQ(opt->size(), 64u);
+
+    // Bogus id -> nullopt (handler maps to 404).
+    EXPECT_FALSE(service_->getInternalToken("does-not-exist").has_value());
+}
+
+TEST_F(InstanceServiceTest, GetInternalTokenSurfacesNullAsEmptyString)
+{
+    // Insert a row directly with internalToken=nullopt to simulate the
+    // legacy pre-0002 shape (the controller never produced such a row
+    // post-0002, but a long-running deployment may still carry them).
+    acc::db::InstanceRow legacy;
+    legacy.id        = "legacy-id";
+    legacy.name      = "legacy";
+    legacy.udpPort   = 9301;
+    legacy.tcpPort   = 9302;
+    legacy.status    = "stopped";
+    legacy.createdAt = 1;
+    legacy.updatedAt = 1;
+    legacy.configDir = (configRoot_ / "legacy-id").string();
+    legacy.internalToken = std::nullopt;
+    acc::db::insertInstance(*conn_, legacy);
+
+    auto opt = service_->getInternalToken("legacy-id");
+    ASSERT_TRUE(opt.has_value());
+    EXPECT_TRUE(opt->empty()) << "legacy row should surface as empty string";
+}
+
+TEST_F(InstanceServiceTest, GenerateCallbackTokenProducesHex)
+{
+    const auto a = generateCallbackToken();
+    const auto b = generateCallbackToken();
+    EXPECT_EQ(a.size(), 64u);
+    EXPECT_EQ(b.size(), 64u);
+    EXPECT_NE(a, b);
+    for (char c : a) {
+        EXPECT_TRUE((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'));
+    }
 }
 
 TEST_F(InstanceServiceTest, CreateRefusesDuplicateName)

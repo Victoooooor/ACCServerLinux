@@ -74,10 +74,23 @@ struct SidecarConfig {
     // Typical values are
     //   http://127.0.0.1:8080/api/internal/instances/<id>/pause
     //   http://127.0.0.1:8080/api/internal/instances/<id>/wake
-    // The controller's loopback-only handler refuses any non-127.0.0.1
-    // peer (see api/instances/handlers.cpp registerInternalVerb).
+    // The controller's handler validates the X-Lazytainer-Token header
+    // against the matching instances row before accepting the verb (see
+    // api/instances/handlers.cpp registerInternalVerb).
     std::string pauseCallbackUrl;
     std::string wakeCallbackUrl;
+
+    // Bearer token the patched lazytainer fork includes in the
+    // `X-Lazytainer-Token` header on every callback POST. The controller
+    // checks the header against `instances.internal_token` for the
+    // matching row and 401s on mismatch. The matching column is generated
+    // and persisted by InstanceService::create() at the same moment this
+    // config is built; rotated when the instance is recreated (sidecar +
+    // ACC container both destroyed and respawned with a fresh token).
+    // Empty -> callback emitted without the header (legacy compat for
+    // pre-0002 rows; the handler accepts NULL-token rows without the
+    // header).
+    std::string callbackToken;
 
     // How often lazytainer samples the packet counters. This is the
     // upper bound on wake-from-paused latency: a driver's join packet

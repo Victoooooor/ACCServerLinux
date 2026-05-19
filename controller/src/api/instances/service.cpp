@@ -154,6 +154,23 @@ std::string generateInstanceUuid()
     return out;
 }
 
+std::string generateCallbackToken()
+{
+    std::array<unsigned char, 32> bytes{};
+    if (RAND_bytes(bytes.data(), static_cast<int>(bytes.size())) != 1) {
+        throw std::runtime_error(
+            "acc::api::instances::generateCallbackToken: RAND_bytes failed");
+    }
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(bytes.size() * 2);
+    for (auto b : bytes) {
+        out.push_back(kHex[(b >> 4) & 0x0F]);
+        out.push_back(kHex[b & 0x0F]);
+    }
+    return out;
+}
+
 bool isValidInstanceName(std::string_view name)
 {
     if (name.empty() || name.size() > 64) return false;
@@ -341,6 +358,13 @@ drogon::Task<InstanceDetail> InstanceService::create(
     const std::string id = generateInstanceUuid();
     const fs::path    cfgDir = configDirFor(deps_.configRoot, id);
 
+    // Per-instance callback bearer. Persisted on the DB row and handed to
+    // the sidecar via env (LAZYTAINER_CALLBACK_TOKEN). Every pause/wake
+    // callback the fork emits carries this in the X-Lazytainer-Token
+    // header; the controller validates against the row before mutating
+    // state. 256-bit entropy = brute-force is not a concern.
+    const std::string callbackToken = generateCallbackToken();
+
     // Merge requested port pair into the config so the on-disk
     // configuration.json matches what the container actually binds.
     acc::instance::InstanceConfig cfg = req.config;
@@ -394,12 +418,15 @@ drogon::Task<InstanceDetail> InstanceService::create(
             if (!deps_.controllerInternalUrl.empty()) {
                 // Loopback callback path — sidecar POSTs us instead of
                 // touching Docker directly. Keeps the DB authoritative.
+                // Token-gated: handlers.cpp validates the X-Lazytainer-
+                // Token header against the matching row.
                 scfg.pauseCallbackUrl =
                     deps_.controllerInternalUrl
                     + "/api/internal/instances/" + id + "/pause";
                 scfg.wakeCallbackUrl =
                     deps_.controllerInternalUrl
                     + "/api/internal/instances/" + id + "/wake";
+                scfg.callbackToken = callbackToken;
             }
             if (req.idleTimeoutSeconds.has_value()) {
                 scfg.inactiveTimeout =
@@ -430,6 +457,7 @@ drogon::Task<InstanceDetail> InstanceService::create(
             row.updatedAt          = row.createdAt;
             row.configDir          = cfgDir.string();
             row.ownerUserId        = ownerUserId;
+            row.internalToken      = callbackToken;
             acc::db::insertInstance(*conn, row);
 
             InstanceDetail detail;
@@ -688,6 +716,19 @@ std::optional<acc::instance::InstanceConfig> InstanceService::getConfig(
     auto row = acc::db::findInstanceById(*conn, id);
     if (!row.has_value()) return std::nullopt;
     return acc::instance::readInstanceConfig(row->configDir);
+}
+
+std::optional<std::string> InstanceService::getInternalToken(
+    std::string_view id)
+{
+    auto conn = deps_.connectionFactory();
+    if (!conn) throw std::runtime_error("db connection unavailable");
+    auto row = acc::db::findInstanceById(*conn, id);
+    if (!row.has_value()) return std::nullopt;
+    // Legacy pre-0002 rows have NULL in the column — surface as an empty
+    // string so the caller can distinguish "no row" (nullopt) from
+    // "row exists but no token" (empty).
+    return row->internalToken.value_or(std::string{});
 }
 
 drogon::Task<void> InstanceService::updateConfig(

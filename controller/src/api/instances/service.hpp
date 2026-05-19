@@ -250,6 +250,19 @@ public:
     [[nodiscard]] std::optional<acc::instance::InstanceConfig> getConfig(
         std::string_view id);
 
+    // Lookup the per-instance internal callback token. Used by the
+    // /api/internal/* handler to validate the X-Lazytainer-Token header.
+    //
+    // Return semantics:
+    //   * std::nullopt              -> no row with that id (caller: 404)
+    //   * row with NULL  token col  -> returns optional<string>("")
+    //                                  (caller: legacy row — fall back
+    //                                  to the loopback-source check)
+    //   * row with token set        -> returns optional<string>(<token>)
+    //                                  (caller: header must match exact)
+    [[nodiscard]] std::optional<std::string> getInternalToken(
+        std::string_view id);
+
     // Config-write path. Permitted only when status is "stopped" or
     // "paused" — starting/running instances refuse the write with a 409
     // because accServer doesn't re-read config without a restart.
@@ -279,6 +292,14 @@ private:
 // Generate a fresh 128-bit UUID (version 4) as a lowercase hex string with
 // dashes (8-4-4-4-12). Uses OpenSSL RAND_bytes for entropy.
 [[nodiscard]] std::string generateInstanceUuid();
+
+// Generate a 256-bit (32-byte) random token rendered as 64 lowercase hex
+// chars. Used as the per-instance bearer the lazytainer sidecar must
+// present on `X-Lazytainer-Token` when it POSTs the /api/internal/*
+// pause/wake callback. 256 bits is overkill against a per-instance brute
+// force, but it costs nothing and removes "should this be longer?" from
+// the threat model.
+[[nodiscard]] std::string generateCallbackToken();
 
 // Validate that a name is acceptable: 1..64 chars, [A-Za-z0-9._-].
 // Matches the auth/endpoints.cpp username policy. Public for tests.

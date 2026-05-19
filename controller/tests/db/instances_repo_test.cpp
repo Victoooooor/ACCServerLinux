@@ -201,3 +201,40 @@ TEST(InstancesRepoTest, CrudRoundTrip)
     EXPECT_TRUE (acc::db::deleteInstance(f.conn, "uuid-1"));
     EXPECT_FALSE(acc::db::findInstanceById(f.conn, "uuid-1").has_value());
 }
+
+TEST(InstancesRepoTest, InternalTokenRoundTrip)
+{
+    Fixture f;
+
+    // Row 1: no token (legacy pre-0002 shape).
+    auto legacy = makeRow("legacy-id", "legacy", 9231, 9232);
+    legacy.containerId  = std::string{"c-legacy"};
+    legacy.internalToken = std::nullopt;
+    acc::db::insertInstance(f.conn, legacy);
+
+    // Row 2: 64-char hex token (what generateCallbackToken() produces).
+    auto withTok = makeRow("tok-id", "tok", 9233, 9234);
+    withTok.containerId   = std::string{"c-tok"};
+    withTok.internalToken =
+        std::string{"deadbeef0123456789abcdef0123456789abcdef"
+                    "0123456789abcdef0123456789abcdef"};
+    acc::db::insertInstance(f.conn, withTok);
+
+    const auto a = acc::db::findInstanceById(f.conn, "legacy-id");
+    ASSERT_TRUE(a.has_value());
+    EXPECT_FALSE(a->internalToken.has_value());
+
+    const auto b = acc::db::findInstanceById(f.conn, "tok-id");
+    ASSERT_TRUE(b.has_value());
+    ASSERT_TRUE(b->internalToken.has_value());
+    EXPECT_EQ(*b->internalToken, *withTok.internalToken);
+
+    // Update path: rotate token on row 1.
+    auto rotated = *a;
+    rotated.internalToken = std::string{"newtoken"};
+    EXPECT_TRUE(acc::db::updateInstance(f.conn, rotated));
+    const auto a2 = acc::db::findInstanceById(f.conn, "legacy-id");
+    ASSERT_TRUE(a2.has_value());
+    ASSERT_TRUE(a2->internalToken.has_value());
+    EXPECT_EQ(*a2->internalToken, "newtoken");
+}

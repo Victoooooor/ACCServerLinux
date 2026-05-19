@@ -34,6 +34,7 @@
 #include "log/parser.hpp"
 
 #include "wiring/bootstrap.hpp"
+#include "wiring/reconciler.hpp"
 #include "wiring/spa_fallback.hpp"
 
 #include "ws/bus_registry.hpp"
@@ -252,6 +253,25 @@ int main(int /*argc*/, char* /*argv*/[])
     // routes — Drogon dispatches matched routes first, falls through to
     // the custom error handler for unmatched).
     acc::wiring::registerSpaFallback(app, cfg.staticRoot);
+
+    // ---- 5b. Schedule startup reconciliation -----------------------------
+    //
+    // Queue a one-shot DB-vs-Docker sync onto the main loop so it fires
+    // once Drogon's event loop is up (the docker client uses Drogon's
+    // HTTP client which needs the loop). Fire-and-forget — failures
+    // don't block startup, the reconciler logs and moves on.
+    {
+        acc::wiring::ReconcilerDeps rdeps;
+        rdeps.connectionFactory = connectionFactory;
+        rdeps.docker            = dockerAdapter.get();
+        app.getLoop()->queueInLoop([rdeps]() mutable {
+            drogon::async_run(
+                [rdeps]() mutable -> drogon::Task<void> {
+                    co_await acc::wiring::reconcileInstancesOnStartup(
+                        std::move(rdeps));
+                });
+        });
+    }
 
     // ---- 6. Signals + run ------------------------------------------------
     installSignalHandlers();

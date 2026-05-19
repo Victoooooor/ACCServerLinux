@@ -139,6 +139,15 @@ acc::docker::ContainerCreateSpec SidecarManager::buildSpec(
         spec.env.emplace_back(
             std::string{"LAZYTAINER_WAKE_CALLBACK_URL="} + cfg.wakeCallbackUrl);
     }
+    // Per-instance bearer the fork includes in X-Lazytainer-Token header
+    // on every callback. The controller refuses callbacks whose header
+    // doesn't match `instances.internal_token` for this id. Emitted only
+    // when callback URLs are set — without a callback there's nothing
+    // for the token to authorize.
+    if (!cfg.callbackToken.empty()) {
+        spec.env.emplace_back(
+            std::string{"LAZYTAINER_CALLBACK_TOKEN="} + cfg.callbackToken);
+    }
 
     // ---- Labels ----
     // Lazytainer reads its OWN labels for per-group `lazytainer.group.

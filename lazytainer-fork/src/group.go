@@ -102,6 +102,16 @@ func callbackURL(url string) error {
 	if err != nil {
 		return err
 	}
+	// Per-instance bearer set by the orchestrator (the ACCServerLinux
+	// controller plumbs this through SidecarConfig.callbackToken ->
+	// LAZYTAINER_CALLBACK_TOKEN env). The controller's /api/internal/*
+	// handler refuses a callback whose header doesn't match the row's
+	// internal_token column. Empty -> header omitted (legacy compat
+	// with pre-token sidecars; the controller falls back to a loopback
+	// check for rows whose token column is NULL).
+	if token := os.Getenv("LAZYTAINER_CALLBACK_TOKEN"); token != "" {
+		req.Header.Set("X-Lazytainer-Token", token)
+	}
 	resp, err := httpClient.Do(req)
 	if err != nil {
 		return err

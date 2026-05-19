@@ -1,0 +1,29 @@
+-- SPDX-License-Identifier: MIT
+--
+-- 0002 — Per-instance internal callback token.
+--
+-- Purpose:
+--   Replace the source-IP-range allowlist on /api/internal/instances/
+--   {id}/{pause,wake} with a per-instance bearer token. The sidecar
+--   gets the token at create time (via env), and includes it in the
+--   `X-Lazytainer-Token` header on every callback. The controller
+--   validates the header against this column.
+--
+-- Why not just the IP allowlist?
+--   Docker port-publish rewrites the sidecar's source IP to the
+--   bridge gateway (RFC1918 172.16.0.0/12). Trusting all RFC1918
+--   accidentally trusts every other container on the same bridge —
+--   including future tenants of a multi-tenant box. Per-instance
+--   tokens isolate each sidecar to ONLY its own /pause and /wake
+--   endpoints; a compromised sidecar can't fiddle with siblings.
+--
+-- Migration safety:
+--   ALTER TABLE ADD COLUMN with no DEFAULT is fine here — NULL is the
+--   sentinel for "rows created before this migration"; the handler
+--   accepts requests without a token IF the column is NULL (legacy
+--   compatibility, plus a one-shot path while the controller hands
+--   out tokens to in-flight pre-existing sidecars on next instance
+--   restart). Once you recreate every old sidecar, every row will
+--   have a non-NULL token and the legacy path is unreachable.
+
+ALTER TABLE instances ADD COLUMN internal_token TEXT;

@@ -501,7 +501,7 @@ void registerInstanceRoutes(drogon::HttpAppFramework& app, Dependencies deps)
         },
         {drogon::Put, "acc::auth::RequireMod"});
 
-    // ---- INTERNAL endpoints (lazytainer callback, loopback-only) -----------
+    // ---- INTERNAL endpoints (lazytainer callback, token-gated) -------------
     //
     // The per-instance lazytainer sidecar can't acquire a user session,
     // so the regular /api/instances/{id}/{pause,wake} routes (RequireMod)
@@ -515,37 +515,44 @@ void registerInstanceRoutes(drogon::HttpAppFramework& app, Dependencies deps)
     //      event, DB stays consistent.
     //
     // We pick (b). The sidecar talks to `http://127.0.0.1:8080/api/
-    // internal/instances/<id>/{pause,wake}`. The handler refuses any
-    // non-loopback peer — sidecar uses `--network=host`, so 127.0.0.1
-    // from its namespace == the host's loopback == the controller's
-    // published port. External callers see 403; loopback-source-spoofing
-    // is not a meaningful attack vector against this surface.
+    // internal/instances/<id>/{pause,wake}` and includes a per-instance
+    // bearer in the `X-Lazytainer-Token` header. The controller compares
+    // the header against `instances.internal_token` for the matching
+    // row; mismatch -> 401, missing row -> 404, exact match -> proceed
+    // through the same status-transition state machine the public
+    // endpoint uses.
+    //
+    // Why token instead of source-IP allowlist:
+    //   Docker port-publish rewrites the sidecar's source IP to the
+    //   bridge gateway (RFC1918 172.16.0.0/12), and accepting all
+    //   RFC1918 would also accept every other container on the same
+    //   bridge — including future co-tenants of a multi-tenant box.
+    //   Per-instance tokens isolate each sidecar to its own /pause and
+    //   /wake.
+    //
+    // Legacy compat: rows created before migration 0002 have NULL in
+    // the column; for those we fall back to a loopback-source check so
+    // an upgrade doesn't strand running instances. New create() always
+    // populates a token; once every pre-0002 sidecar is recreated the
+    // legacy branch is unreachable.
     //
     // No audit user since lazytainer has no session — we annotate via
     // `actor=system:lazytainer` in the audit details JSON instead.
-    auto isLoopback = [](const drogon::HttpRequestPtr& req) -> bool {
+    auto isLoopbackPeer = [](const drogon::HttpRequestPtr& req) -> bool {
         const auto ip = req->getPeerAddr().toIp();
-        // Cover IPv4-loopback (127.0.0.1) + the common IPv6-mapped form
-        // (::ffff:127.0.0.1) + bare IPv6-loopback (::1).
         if (ip == "127.0.0.1" || ip == "::1"
             || ip.rfind("::ffff:127.", 0) == 0) {
             return true;
         }
-        // Docker port-publish rewrites source IPs to the bridge gateway
-        // before forwarding to the container. From inside the controller,
-        // a request that originated on the HOST's loopback shows up with
-        // peer = docker bridge gateway (172.16.0.0/12 by default). Accept
-        // any RFC1918 10.x / 172.16-31.x / 192.168.x — i.e. private LANs.
-        // The sidecar runs on `--network=host`, so its only path to us
-        // IS via host loopback; legitimate external attackers would not
-        // share the docker bridge with us.
+        // Docker port-publish rewrites loopback-source requests to the
+        // bridge gateway. Accept any RFC1918 — this branch is reachable
+        // only when the matching DB row has a NULL token (legacy).
         if (ip.rfind("10.", 0) == 0
             || ip.rfind("192.168.", 0) == 0
             || ip.rfind("::ffff:10.", 0) == 0
             || ip.rfind("::ffff:192.168.", 0) == 0) {
             return true;
         }
-        // 172.16.0.0 - 172.31.255.255 — Docker's default bridge range
         if (ip.rfind("172.", 0) == 0 || ip.rfind("::ffff:172.", 0) == 0) {
             const auto base = ip.rfind("::ffff:", 0) == 0 ? ip.substr(7) : ip;
             const auto dot1 = base.find('.', 4);
@@ -563,23 +570,63 @@ void registerInstanceRoutes(drogon::HttpAppFramework& app, Dependencies deps)
                                     auto opLambda) {
         app.registerHandlerViaRegex(
             path,
-            [svc, verb, opLambda, isLoopback](drogon::HttpRequestPtr req)
+            [svc, verb, opLambda, isLoopbackPeer](drogon::HttpRequestPtr req)
                 -> drogon::Task<drogon::HttpResponsePtr> {
-                if (!isLoopback(req)) {
-                    co_return makeError(drogon::k403Forbidden,
-                                        "loopback-only endpoint");
+                // Pull the id out of the path before anything DB-touching
+                // so we can return 400 on malformed path without a DB hop.
+                const auto id = extractInstanceId(req->path());
+                if (!id) {
+                    co_return makeError(drogon::k400BadRequest,
+                                        "malformed instance id");
+                }
+                const auto storedOpt = svc->getInternalToken(*id);
+                if (!storedOpt.has_value()) {
+                    co_return makeError(drogon::k404NotFound,
+                                        "instance not found");
+                }
+                const auto& stored = *storedOpt;
+                const auto header   = req->getHeader("X-Lazytainer-Token");
+                if (!stored.empty()) {
+                    // Non-legacy row: header MUST match the stored token
+                    // exactly. constant-time compare is overkill for a
+                    // 256-bit secret over a loopback hop but cheap.
+                    if (header.size() != stored.size()
+                        || header.empty()) {
+                        co_return makeError(
+                            drogon::k401Unauthorized,
+                            "missing or invalid X-Lazytainer-Token");
+                    }
+                    unsigned char diff = 0;
+                    for (std::size_t i = 0; i < stored.size(); ++i) {
+                        diff |= static_cast<unsigned char>(
+                            stored[i] ^ header[i]);
+                    }
+                    if (diff != 0) {
+                        co_return makeError(
+                            drogon::k401Unauthorized,
+                            "missing or invalid X-Lazytainer-Token");
+                    }
+                } else {
+                    // Legacy row (token column NULL): fall back to the
+                    // loopback-source check until the sidecar is recreated
+                    // with a token-bearing env.
+                    if (!isLoopbackPeer(req)) {
+                        co_return makeError(
+                            drogon::k401Unauthorized,
+                            "legacy callback requires loopback peer");
+                    }
                 }
                 // Same status-transition checks the public endpoints
                 // get. Reuse doStateChange so audit + error mapping
                 // stay identical.
                 co_return co_await doStateChange(
                     req, verb,
-                    [svc, opLambda](std::string_view id)
+                    [svc, opLambda](std::string_view innerId)
                         -> drogon::Task<void> {
-                        co_await opLambda(*svc, id);
+                        co_await opLambda(*svc, innerId);
                     });
             },
-            {drogon::Post});   // NO auth filter — gated by isLoopback above
+            {drogon::Post});   // NO auth filter — gated by token check above
     };
 
     registerInternalVerb(

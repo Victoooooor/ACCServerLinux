@@ -417,3 +417,33 @@ TEST(SidecarBuildSpecTest, NoHostDockerSocketBindMount)
         EXPECT_NE(mt.target, "/var/run/docker.sock");
     }
 }
+
+TEST(SidecarBuildSpecTest, CallbackTokenEnvEmittedWhenSet)
+{
+    auto client = makeUnusedClient();
+    SidecarManager m{client, "img:test"};
+
+    auto cfg = makeBaseCfg();
+    cfg.pauseCallbackUrl = "http://127.0.0.1:8080/api/internal/instances/x/pause";
+    cfg.wakeCallbackUrl  = "http://127.0.0.1:8080/api/internal/instances/x/wake";
+    cfg.callbackToken    = "deadbeef";
+
+    auto spec = m.buildSpec(cfg);
+    EXPECT_NE(std::find(spec.env.begin(), spec.env.end(),
+                        std::string{"LAZYTAINER_CALLBACK_TOKEN=deadbeef"}),
+              spec.env.end());
+}
+
+TEST(SidecarBuildSpecTest, CallbackTokenEnvAbsentWhenUnset)
+{
+    auto client = makeUnusedClient();
+    SidecarManager m{client, "img:test"};
+
+    // Default cfg has empty callbackToken — must NOT produce a token env var
+    // (lazytainer-fork omits the header when env var is unset).
+    auto spec = m.buildSpec(makeBaseCfg());
+    for (const auto& e : spec.env) {
+        EXPECT_FALSE(e.rfind("LAZYTAINER_CALLBACK_TOKEN=", 0) == 0)
+            << "unexpected token env: " << e;
+    }
+}

@@ -108,6 +108,63 @@ The smoke test exercises the full lifecycle: stack up → login →
 create instance → start → pause → wake → stop → delete. It uses its
 own admin password and tears the stack down on success.
 
+## Port requirements
+
+ACCServerLinux uses two distinct traffic classes, allocated and bound
+on the same public IP:
+
+| Port range | Protocol | Service | Required? |
+|---|---|---|---|
+| `8080` (or your reverse-proxy 443) | TCP | Controller web UI + REST + WS | ✅ |
+| `9231` / `9232` | UDP / TCP | First ACC instance (game traffic) | ✅ per instance |
+| `9233` / `9234` | UDP / TCP | Second ACC instance | per instance |
+| `9235` / `9236` | UDP / TCP | Third ACC instance | per instance |
+| ... | UDP / TCP | (allocator base+2N) | ... |
+| `8999` | UDP | LAN-discovery server-list response | only if using `serverList.json` distribution path |
+| `2375` (loopback only) | TCP | docker-socket-proxy (instance lifecycle) | internal — DO NOT expose publicly |
+
+### Allocation rules
+
+The controller's port allocator
+(`controller/src/db/repositories/instances_repo.cpp::allocateNextPortPair`)
+walks the `instances` table and reserves the lowest free `(udp, tcp)`
+pair starting at `9231/9232`. Each instance owns one pair exclusively;
+DB unique constraints prevent collisions. Default step = 2 per
+instance. Pair is never reused until the instance row is deleted.
+
+### Firewall
+
+For a public-domain deploy, open at least:
+
+```
+TCP 443                ← HTTPS web UI through reverse proxy (Caddy/nginx)
+UDP 9231-9330          ← ACC game UDP for up to 50 instances
+TCP 9232-9330          ← ACC game TCP handshake
+UDP 8999               ← optional, only if using `serverList.json` league
+                         distribution (handbook §III.3.1)
+```
+
+Adjust the upper bound by how many concurrent ACC instances you expect
+to host.
+
+### How drivers connect
+
+Two viable paths (both work):
+
+1. **Direct Connect with hostname**: drivers paste `acc.example.com:9231`
+   (or whatever port the controller UI shows for that instance) into ACC's
+   Multiplayer → Direct Connect dialog. ACC resolves the DNS and dials
+   the socket. Nothing to install client-side.
+2. **`serverList.json` distribution**: distribute a JSON file containing
+   `{"leagueServerIP": "acc.example.com"}` for drivers to drop into
+   `~/Documents/Assetto Corsa Competizione/Config/`. ACC's
+   "Multiplayer → LAN Servers" tab will then list every instance you
+   host (cleaner UX once you have multiple). Requires UDP 8999 open AND
+   `lanDiscovery=1` per instance.
+
+For 1-5 instances, Direct Connect is enough. For 10+ or for league
+admin workflows, `serverList.json` distribution wins. Both can coexist.
+
 ## Operations
 
 ### Update the controller after a code change

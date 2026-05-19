@@ -1,5 +1,55 @@
 # Known Issues
 
+## ⚠ Lazytainer auto-pause is BROKEN under `--network=host`
+
+**Symptom.** Sidecar `lazytainer-<uuid>` is in restart loop with:
+```
+panic: runtime error: index out of range [0] with length 0
+goroutine 1 [running]:
+main.configureFromLabels()
+	github.com/lazytainer/lazytainer.go:60
+```
+
+ACC instance container keeps running indefinitely; no idle-pause ever
+fires.
+
+**Root cause.** Lazytainer's `configureFromLabels()` calls
+`os.Hostname()` to discover its own container ID. On
+`--network=host`, Docker sets the container's hostname to the HOST's
+hostname (e.g. `VICTOR-ARCH`), not the container's short ID. Lazytainer
+then queries `containers/json?filters={"id":["VICTOR-ARCH"]}` and gets
+zero results, then accesses `containers[0]` → panic.
+
+**Upstream status.** Lazytainer (`vmorganp/Lazytainer`) does not document
+support for host networking; no `LAZYTAINER_SELF_ID` env override
+exists. Tested with `:2.0.10` (currently `:latest`) and `:2.0.19`,
+both panic identically.
+
+**Why we need host networking.** Lazytainer reads packet counts on the
+configured `netInterface` (default `eth0`) using a pcap-style counter.
+On a bridge network it sees the container's `veth*`, not the host's
+`eth0` where the real game UDP traffic lands. Without seeing host
+eth0, it cannot detect wake-on-traffic, which defeats the entire
+purpose of the sidecar.
+
+**Workarounds (none landed).**
+- Fork lazytainer to add an env-based self-identification override.
+  Smallest patch (~10 lines) — probably the right path.
+- Replace lazytainer with a small custom daemon that reads
+  `/sys/class/net/eth0/statistics/{rx,tx}_bytes` + calls Docker pause
+  API via socket-proxy.
+- Drop wake-on-traffic entirely; rely on manual pause/wake from the
+  controller UI.
+
+**Practical impact today.** Instances stay running forever (or until
+`docker stop` / API stop). Per the audit, accServer.exe baseline CPU
+is ~5-15% per instance. Not catastrophic, but defeats the auto-cost-
+savings story from the architecture doc.
+
+---
+
+
+
 ## ✅ RESOLVED — accServer.exe self-terminates under Wine after lobby registration
 
 **Root cause: entrypoint ran with cwd = config dir, but accServer expects

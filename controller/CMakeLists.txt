@@ -111,6 +111,9 @@ add_subdirectory(src/api/instances)
 # without re-compiling main.cpp.
 add_library(controller_core STATIC
     src/api/health.cpp
+    src/config.cpp
+    src/wiring/bootstrap.cpp
+    src/wiring/spa_fallback.cpp
 )
 target_include_directories(controller_core PUBLIC src)
 target_link_libraries(controller_core

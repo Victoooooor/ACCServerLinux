@@ -37,6 +37,7 @@ WORKDIR /src
 COPY CMakeLists.txt ./
 COPY src ./src
 COPY tests ./tests
+COPY migrations ./migrations
 
 RUN --mount=type=cache,target=/ccache \
     cmake -S . -B build -G Ninja \
@@ -67,9 +68,26 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && useradd  --system --uid 1000 --gid 1000 --home-dir /var/lib/controller \
                 --shell /usr/sbin/nologin controller \
     && mkdir -p /var/lib/controller/static \
-    && chown -R controller:controller /var/lib/controller
+                /var/lib/controller/data \
+                /usr/local/share/controller \
+    && chown -R controller:controller /var/lib/controller \
+    && chown -R controller:controller /usr/local/share/controller
 
 COPY --from=builder /src/build/controller /usr/local/bin/controller
+
+# Schema migrations — the binary reads from this path on startup. Kept under
+# /usr/local/share so it lives in the image, not on the writable data volume.
+COPY --from=builder /src/migrations /usr/local/share/controller/migrations
+
+# Note: the SPA bundle (web/dist) is intentionally NOT copied here. The web/
+# tree lives in a separate top-level directory and is currently not part of
+# this multi-stage build. To ship the SPA, either:
+#   (a) Add a third stage that runs `npm ci && npm run build` in /web and
+#       copies the resulting dist/ into /var/lib/controller/static, OR
+#   (b) Build the SPA out-of-band and bind-mount it over /var/lib/controller/static.
+# Until then, the controller serves a placeholder index.html via the SPA
+# fallback handler (see src/wiring/spa_fallback.cpp); REST + WS endpoints
+# remain fully functional.
 
 USER controller:controller
 WORKDIR /var/lib/controller

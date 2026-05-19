@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: MIT
+//
+// Implementation of ControllerConfig::loadFromEnv.
+
+#include "config.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <string_view>
+
+namespace acc {
+
+namespace {
+
+// Tiny getenv wrapper returning std::string. Empty string when unset.
+std::string env(const char* k)
+{
+    const char* v = std::getenv(k);
+    return v ? std::string{v} : std::string{};
+}
+
+// Trim ASCII whitespace from both ends.
+std::string trim(std::string s)
+{
+    auto first = std::find_if_not(s.begin(), s.end(),
+        [](unsigned char c){ return std::isspace(c); });
+    s.erase(s.begin(), first);
+    auto last = std::find_if_not(s.rbegin(), s.rend(),
+        [](unsigned char c){ return std::isspace(c); }).base();
+    s.erase(last, s.end());
+    return s;
+}
+
+std::string toLower(std::string s)
+{
+    std::transform(s.begin(), s.end(), s.begin(),
+        [](unsigned char c){ return static_cast<char>(std::tolower(c)); });
+    return s;
+}
+
+// Split "host:port" into (host, port). Returns false on malformed input.
+// IPv6 not handled — the controller listens on a single IPv4 address per
+// the architecture (TLS terminates at a reverse proxy in production).
+bool splitHostPort(std::string_view s, std::string& host, std::uint16_t& port)
+{
+    auto colon = s.rfind(':');
+    if (colon == std::string_view::npos || colon == 0 || colon == s.size() - 1) {
+        return false;
+    }
+    host = std::string{s.substr(0, colon)};
+    auto portStr = std::string{s.substr(colon + 1)};
+    try {
+        unsigned long parsed = std::stoul(portStr);
+        if (parsed == 0 || parsed > 65535) return false;
+        port = static_cast<std::uint16_t>(parsed);
+    } catch (...) {
+        return false;
+    }
+    return true;
+}
+
+// True iff host is a loopback literal we recognise. The dev-mode cookie
+// downgrade is gated on this so a misconfigured prod box doesn't silently
+// send Secure-less cookies over the public internet.
+bool isLoopback(std::string_view host)
+{
+    return host == "127.0.0.1"
+        || host == "::1"
+        || host == "localhost";
+}
+
+bool parseInt(std::string_view s, int& out)
+{
+    try {
+        size_t end = 0;
+        const long v = std::stol(std::string{s}, &end);
+        if (end != s.size()) return false;
+        out = static_cast<int>(v);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+}  // namespace
+
+ControllerConfig loadConfigFromEnv()
+{
+    ControllerConfig c;
+
+    // CONTROLLER_LISTEN
+    if (auto raw = env("CONTROLLER_LISTEN"); !raw.empty()) {
+        std::string host;
+        std::uint16_t port = 0;
+        if (splitHostPort(trim(raw), host, port)) {
+            c.listenHost = std::move(host);
+            c.listenPort = port;
+        } else {
+            c.warnings.emplace_back(
+                "CONTROLLER_LISTEN malformed (\"" + raw +
+                "\"); falling back to default 0.0.0.0:8080");
+        }
+    }
+
+    if (auto v = env("CONTROLLER_PUBLIC_BASE_URL"); !v.empty()) {
+        c.publicBaseUrl = trim(std::move(v));
+    }
+
+    if (auto v = env("CONTROLLER_DB_PATH"); !v.empty()) {
+        c.dbPath = trim(std::move(v));
+    }
+    if (auto v = env("CONTROLLER_MIGRATIONS_DIR"); !v.empty()) {
+        // Undocumented but accepted: lets dev mode point at the repo's
+        // controller/migrations/ without rebuilding the image.
+        c.migrationsDir = trim(std::move(v));
+    }
+    if (auto v = env("CONTROLLER_STATIC_ROOT"); !v.empty()) {
+        c.staticRoot = trim(std::move(v));
+    }
+
+    if (auto v = env("CONTROLLER_ACC_BINARY_PATH"); !v.empty()) {
+        c.accBinaryPath = trim(std::move(v));
+    }
+    if (auto v = env("CONTROLLER_ACC_CFG_ROOT"); !v.empty()) {
+        c.accCfgRoot = trim(std::move(v));
+    }
+
+    if (auto v = env("CONTROLLER_FIRST_ADMIN_USERNAME"); !v.empty()) {
+        c.firstAdminUsername = trim(std::move(v));
+    }
+    // NEVER a default — empty means "skip bootstrap".
+    c.firstAdminPassword = env("CONTROLLER_FIRST_ADMIN_PASSWORD");
+
+    // Docker socket: explicit override wins, then compose alias, then default.
+    if (auto v = env("CONTROLLER_DOCKER_API_URL"); !v.empty()) {
+        c.dockerApiUrl = trim(std::move(v));
+    } else if (auto v2 = env("DOCKER_SOCKET_PROXY_URL"); !v2.empty()) {
+        c.dockerApiUrl = trim(std::move(v2));
+    }
+
+    if (auto v = env("CONTROLLER_LOG_LEVEL"); !v.empty()) {
+        c.logLevel = toLower(trim(std::move(v)));
+    }
+
+    if (auto v = env("CONTROLLER_IDLE_TIMEOUT_SECONDS"); !v.empty()) {
+        int parsed = 0;
+        if (parseInt(trim(v), parsed) && parsed >= 0 && parsed <= 86400 * 7) {
+            c.idleTimeoutSeconds = parsed;
+        } else {
+            c.warnings.emplace_back(
+                "CONTROLLER_IDLE_TIMEOUT_SECONDS invalid (\"" + v +
+                "\"); using default " +
+                std::to_string(c.idleTimeoutSeconds));
+        }
+    }
+
+    // Cookie hardening: a non-loopback bind on plain HTTP is the production
+    // signal. We default to Secure=true unless we're certain we're on dev
+    // loopback. Operators terminating TLS at a reverse proxy in front of
+    // the controller get the right behaviour by default.
+    c.secureCookie = !isLoopback(c.listenHost);
+
+    return c;
+}
+
+}  // namespace acc

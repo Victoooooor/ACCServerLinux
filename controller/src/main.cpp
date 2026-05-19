@@ -2,10 +2,42 @@
 //
 // ACC controller — entrypoint.
 //
-// Scaffold only. No business logic. Drogon framework + one /health endpoint
-// + SPA static mount + graceful SIGTERM/SIGINT shutdown.
+// Responsibilities of main() in order:
+//   1. Parse env vars -> ControllerConfig.
+//   2. Configure logging.
+//   3. Open the SQLite DB, run migrations, optionally seed first admin.
+//   4. Construct long-lived service objects (Docker client, sidecar manager,
+//      bus registry, log tailer, instance service, etc.).
+//   5. Register HTTP routes (health + auth + instances), WS deps, SPA fallback.
+//   6. Install signal handlers + run.
+//   7. On quit: stop the log tailers, let stack unwinding close the DB.
+//
+// Everything that is testable lives in src/wiring/ or one of the subsystem
+// libraries — this file is a coordinator only.
 
 #include "api/health.hpp"
+#include "api/instances/handlers.hpp"
+#include "api/instances/service.hpp"
+
+#include "auth/endpoints.hpp"
+
+#include "config.hpp"
+
+#include "db/connection.hpp"
+#include "db/migrations.hpp"
+
+#include "docker/client.hpp"
+
+#include "lazytainer/sidecar.hpp"
+
+#include "log/parser.hpp"
+
+#include "wiring/bootstrap.hpp"
+#include "wiring/spa_fallback.hpp"
+
+#include "ws/bus_registry.hpp"
+#include "ws/log_tailer.hpp"
+#include "ws/logs_controller.hpp"
 
 #include <drogon/HttpAppFramework.h>
 #include <trantor/utils/Logger.h>
@@ -13,22 +45,17 @@
 #include <csignal>
 #include <cstdlib>
 #include <iostream>
+#include <memory>
 #include <string>
-#include <string_view>
+#include <thread>
 
 namespace {
 
-constexpr std::string_view kListenAddr = "0.0.0.0";
-constexpr uint16_t         kListenPort = 8080;
-constexpr std::string_view kStaticRoot = "/var/lib/controller/static";
-
 // Drogon's HttpAppFramework is a singleton; signal handlers reach it via
-// drogon::app(). We only need to remember whether shutdown was requested.
+// drogon::app(). Async-signal-safe path: drogon::app().quit() posts a
+// quit event onto the main loop and returns.
 extern "C" void handleShutdownSignal(int signum)
 {
-    // async-signal-safe path: just enqueue quit() and return.
-    // drogon::app().quit() is documented as safe to call from signal handlers
-    // because it posts to the main event loop.
     LOG_WARN << "received signal " << signum << " — shutting down";
     drogon::app().quit();
 }
@@ -54,40 +81,183 @@ void installSignalHandlers()
 
 int main(int /*argc*/, char* /*argv*/[])
 {
+    // ---- 1. Config -------------------------------------------------------
+    auto cfg = acc::loadConfigFromEnv();
+
     auto& app = drogon::app();
 
-    // Logging: stdout, INFO level. Drogon's logger is built on Trantor.
-    trantor::Logger::setLogLevel(trantor::Logger::kInfo);
-    app.setLogPath("");                       // empty path => stdout
-    app.setLogLevel(trantor::Logger::kInfo);
+    // ---- 2. Logging ------------------------------------------------------
+    {
+        trantor::Logger::LogLevel lvl = trantor::Logger::kInfo;
+        const bool levelOk = acc::wiring::parseLogLevel(cfg.logLevel, lvl);
+        trantor::Logger::setLogLevel(lvl);
+        app.setLogPath("");                       // empty path => stdout
+        app.setLogLevel(lvl);
+        if (!levelOk) {
+            LOG_WARN << "CONTROLLER_LOG_LEVEL unrecognised (\""
+                     << cfg.logLevel << "\"); falling back to info";
+        }
+    }
+    // Flush warnings the config parser accumulated before the logger was up.
+    for (const auto& w : cfg.warnings) {
+        LOG_WARN << "config: " << w;
+    }
+    LOG_INFO << "ACC controller starting (version 0.0.1)";
+    LOG_INFO << "  listen        : " << cfg.listenHost << ":" << cfg.listenPort;
+    LOG_INFO << "  db            : " << cfg.dbPath.string();
+    LOG_INFO << "  migrations    : " << cfg.migrationsDir.string();
+    LOG_INFO << "  static root   : " << cfg.staticRoot.string();
+    LOG_INFO << "  docker api    : " << cfg.dockerApiUrl;
+    LOG_INFO << "  acc binary    : " << cfg.accBinaryPath.string();
+    LOG_INFO << "  acc cfg root  : " << cfg.accCfgRoot.string();
+    LOG_INFO << "  log level     : " << cfg.logLevel;
+    LOG_INFO << "  idle timeout  : " << cfg.idleTimeoutSeconds << "s";
+    LOG_INFO << "  secure cookie : " << (cfg.secureCookie ? "yes" : "no");
 
-    app.addListener(std::string{kListenAddr}, kListenPort);
+    // ---- 3. DB + migrations + first-admin --------------------------------
+    try {
+        acc::wiring::ensureDbParentDir(cfg.dbPath);
+    } catch (const std::exception& ex) {
+        LOG_ERROR << "could not create DB parent dir: " << ex.what();
+        return EXIT_FAILURE;
+    }
 
-    // Static SPA bundle. Directory may not exist yet in dev — Drogon tolerates
-    // a missing document root and will simply 404. Real bundle lands here in
-    // the production image (see Dockerfile).
-    app.setDocumentRoot(std::string{kStaticRoot});
-    // SPA fallback: any unmatched GET should serve index.html so client-side
-    // router (react-router) can take over.
+    // A single "boot" connection used for migrations + admin seeding. The
+    // per-request connections opened later via the factory are independent
+    // (per-thread sqlite handles, the recommended pattern).
+    std::shared_ptr<acc::db::Connection> bootConn;
+    try {
+        bootConn = std::make_shared<acc::db::Connection>(cfg.dbPath);
+    } catch (const std::exception& ex) {
+        LOG_ERROR << "could not open DB " << cfg.dbPath.string()
+                  << ": " << ex.what();
+        return EXIT_FAILURE;
+    }
+
+    try {
+        acc::db::Migrator migrator{*bootConn, cfg.migrationsDir};
+        const int applied = migrator.applyAll();
+        LOG_INFO << "applied " << applied << " migration(s); schema version="
+                 << migrator.currentVersion();
+    } catch (const std::exception& ex) {
+        LOG_ERROR << "migrations failed: " << ex.what();
+        return EXIT_FAILURE;
+    }
+
+    try {
+        acc::wiring::seedFirstAdminIfNeeded(*bootConn, cfg);
+    } catch (const std::exception& ex) {
+        LOG_ERROR << "first-admin seed failed: " << ex.what();
+        return EXIT_FAILURE;
+    }
+
+    // ---- 4. Service construction -----------------------------------------
+    //
+    // Order matters only for the deps that hand-off references. The shared
+    // Docker client is the linchpin: it's borrowed by the sidecar manager,
+    // the log tailer's adapter, and the instance service.
+
+    acc::docker::Client dockerClient(
+        acc::docker::Client::Config{.baseUrl = cfg.dockerApiUrl});
+
+    acc::lazytainer::SidecarManager sidecar(dockerClient);
+
+    acc::ws::BusRegistry busRegistry;
+
+    acc::ws::DockerLogStreamer logStreamer{dockerClient};
+    acc::ws::LogTailer         logTailer{logStreamer, busRegistry};
+
+    // Instance service requires the IDockerClient + ISidecarManager seams.
+    // The adapters wrap our concrete instances.
+    auto dockerAdapter  = acc::api::instances::makeDockerClientAdapter(dockerClient);
+    auto sidecarAdapter = acc::api::instances::makeSidecarManagerAdapter(sidecar);
+
+    // The per-request connection factory: opens a fresh sqlite handle each
+    // call. SQLite is built thread-safe, but the wrapper is not internally
+    // synchronised — a fresh handle per request is the recommended pattern
+    // (also documented in db/connection.hpp).
+    const auto dbPath = cfg.dbPath;
+    auto connectionFactory =
+        [dbPath]() -> std::shared_ptr<acc::db::Connection> {
+            return std::make_shared<acc::db::Connection>(dbPath);
+        };
+
+    acc::api::instances::ServiceDeps svcDeps;
+    svcDeps.connectionFactory  = connectionFactory;
+    svcDeps.docker             = dockerAdapter.get();
+    svcDeps.sidecar            = sidecarAdapter.get();
+    svcDeps.configRoot         = cfg.accCfgRoot;
+    svcDeps.accBinaryHostPath  = cfg.accBinaryPath;
+    acc::api::instances::InstanceService instanceService{std::move(svcDeps)};
+
+    // ---- 5. Route registration ------------------------------------------
+    //
+    // Drogon's HTTP server takes app-wide knobs first so route registration
+    // can rely on them. The static-files document root is what makes the
+    // SPA bundle servable; the SPA fallback (registered below) handles any
+    // unmatched GET.
+
+    app.addListener(cfg.listenHost, cfg.listenPort);
+    app.setDocumentRoot(cfg.staticRoot.string());
     app.setImplicitPageEnable(true);
     app.setImplicitPage("index.html");
-
-    // Sensible defaults for an admin-facing API service.
     app.setClientMaxBodySize(8 * 1024 * 1024);    // 8 MiB
     app.setIdleConnectionTimeout(60);
-    app.setThreadNum(0);                          // 0 => one per CPU core
 
-    // Routes.
+    // 0 == auto; we set it explicitly to surface the value in the log.
+    unsigned int threads = std::thread::hardware_concurrency();
+    if (threads == 0) threads = 4;
+    app.setThreadNum(threads);
+    LOG_INFO << "  worker threads: " << threads;
+
+    // Health (already-registered shape).
     acc::api::registerHealthRoutes(app);
 
+    // Auth routes + filter dependencies. registerAuthRoutes() also calls
+    // setAuthDependencies() internally so the RequireAuth / RequireMod /
+    // RequireAdmin filters can resolve sessions per request.
+    {
+        acc::auth::EndpointDeps deps;
+        deps.connectionFactory = connectionFactory;
+        deps.secureCookie      = cfg.secureCookie;
+        acc::auth::registerAuthRoutes(app, std::move(deps));
+    }
+
+    // Instance routes.
+    {
+        acc::api::instances::Dependencies deps;
+        deps.service = &instanceService;
+        acc::api::instances::registerInstanceRoutes(app, deps);
+    }
+
+    // WS log streaming — controller auto-registers via DrObject, only its
+    // deps need to be wired before the first connection.
+    {
+        acc::ws::LogsControllerDeps deps;
+        deps.busRegistry        = &busRegistry;
+        deps.connectionFactory  = connectionFactory;
+        acc::ws::setLogsControllerDeps(std::move(deps));
+    }
+
+    // SPA fallback for unmatched GETs (must be registered AFTER the API
+    // routes — Drogon dispatches matched routes first, falls through to
+    // the custom error handler for unmatched).
+    acc::wiring::registerSpaFallback(app, cfg.staticRoot);
+
+    // ---- 6. Signals + run ------------------------------------------------
     installSignalHandlers();
 
-    LOG_INFO << "ACC controller starting — listening on "
-             << kListenAddr << ":" << kListenPort;
-    LOG_INFO << "static root: " << kStaticRoot;
+    LOG_INFO << "controller ready — listening on "
+             << cfg.listenHost << ":" << cfg.listenPort;
 
-    app.run();  // blocks until quit() called.
+    // run() blocks until quit() is called from the signal handler.
+    app.run();
 
-    LOG_INFO << "ACC controller stopped cleanly";
+    // ---- 7. Shutdown -----------------------------------------------------
+    //
+    // The LogTailer destructor cancels every running tail; we don't have
+    // to do that manually. The sqlite handles close as their shared_ptrs
+    // drop. The Docker client cleans up its drogon::HttpClient on dtor.
+    LOG_INFO << "controller stopped cleanly";
     return EXIT_SUCCESS;
 }

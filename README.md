@@ -51,7 +51,17 @@ runtime stubs — you must force the Windows variant via SteamCMD.
 
 ```bash
 git clone <this-repo> && cd ACCServerLinux
+scripts/install-acc-server.sh YOUR_STEAM_USERNAME
+```
 
+The helper runs SteamCMD with the Windows platform override, lands
+`accServer.exe` in `server/server/`, and upserts the resolved absolute
+path into `docker/.env` so `docker compose up` picks it up without
+further editing. Re-runnable; pass `--force` to wipe + re-download.
+
+Steam Guard prompts in-terminal. Manual equivalent if you'd rather:
+
+```bash
 steamcmd \
   +@sSteamCmdForcePlatformType windows \
   +force_install_dir "$PWD/server" \
@@ -59,9 +69,6 @@ steamcmd \
   +app_update 1430110 validate \
   +quit
 ```
-
-Steam Guard prompts in-terminal. After completion, `accServer.exe` lands
-in `server/server/` (one level deeper — SteamCMD's nested install layout).
 
 ### 3. Pull / tag third-party images
 

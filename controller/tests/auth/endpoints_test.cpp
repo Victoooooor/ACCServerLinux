@@ -21,6 +21,7 @@
 #include "auth/endpoints.hpp"
 #include "auth/middleware.hpp"
 #include "auth/session.hpp"
+#include "auth/totp.hpp"
 
 #include "db/connection.hpp"
 #include "db/migrations.hpp"
@@ -28,6 +29,8 @@
 #include "db/repositories/users_repo.hpp"
 
 #include "auth/password.hpp"
+
+#include <liboath/oath.h>
 
 #include <drogon/Cookie.h>
 #include <drogon/HttpAppFramework.h>
@@ -320,6 +323,30 @@ int countSessions()
     auto s = h.sharedConn->prepare("SELECT COUNT(*) FROM sessions;");
     if (!s.step()) return 0;
     return static_cast<int>(s.columnInt(0));
+}
+
+// Compute a 6-digit TOTP for `base32Secret` at the current wall-clock
+// time. Used by the TOTP-login subcases below to drive the verify path
+// the same way a real authenticator app would.
+std::string makeCurrentTotp(const std::string& base32Secret)
+{
+    (void)oath_init();
+    char*  raw    = nullptr;
+    size_t rawLen = 0;
+    EXPECT_EQ(
+        oath_base32_decode(base32Secret.data(), base32Secret.size(),
+                           &raw, &rawLen),
+        OATH_OK);
+    char codeBuf[7] = {};
+    const time_t now = static_cast<time_t>(
+        std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count());
+    const int rc = oath_totp_generate(raw, rawLen, now,
+                                      /*step=*/30, /*offset=*/0,
+                                      /*digits=*/6, codeBuf);
+    EXPECT_EQ(rc, OATH_OK);
+    ::free(raw);
+    return std::string{codeBuf};
 }
 
 }  // namespace
@@ -635,5 +662,175 @@ TEST(AuthEndpointsE2E, FullJourney)
         ASSERT_TRUE(resp);
         // Must be 401 — the auth path never consults the query string.
         EXPECT_EQ(resp->statusCode(), drogon::k401Unauthorized);
+    }
+
+    // =====================================================================
+    // TOTP enrolment + login flow
+    //
+    // We use 'vincent' (mod after the role-promote subcase above). Login
+    // first to get a fresh cookie since the password change earlier
+    // revoked older sessions for other accounts but vincent's hasn't
+    // been touched.
+    // =====================================================================
+    std::string vincentCookie;
+    {
+        Json::Value body;
+        body["username"] = "vincent";
+        body["password"] = "viewer-pw-1234567";
+        auto req  = buildReq(drogon::Post, "/api/login", {}, &body);
+        auto resp = sendSync(client, req);
+        ASSERT_TRUE(resp);
+        ASSERT_EQ(resp->statusCode(), drogon::k200OK);
+        vincentCookie = extractSessionCookie(resp);
+        ASSERT_FALSE(vincentCookie.empty());
+    }
+
+    // -------- /api/me/totp/enroll : unauth -> 401 --------
+    {
+        auto req  = buildReq(drogon::Post, "/api/me/totp/enroll");
+        auto resp = sendSync(client, req);
+        ASSERT_TRUE(resp);
+        EXPECT_EQ(resp->statusCode(), drogon::k401Unauthorized);
+    }
+
+    // -------- /api/me/totp/enroll : returns secret + provisioningUri --------
+    std::string enrolledSecret;
+    {
+        auto req  = buildReq(drogon::Post, "/api/me/totp/enroll",
+                             vincentCookie);
+        auto resp = sendSync(client, req);
+        ASSERT_TRUE(resp);
+        ASSERT_EQ(resp->statusCode(), drogon::k200OK);
+        auto j = parseJson(resp);
+        ASSERT_TRUE(j.isMember("secret"));
+        ASSERT_TRUE(j.isMember("provisioningUri"));
+        enrolledSecret = j["secret"].asString();
+        EXPECT_EQ(enrolledSecret.size(), 32u);
+        EXPECT_EQ(j["provisioningUri"].asString().find("otpauth://totp/"), 0u);
+        EXPECT_NE(j["provisioningUri"].asString().find("vincent"),
+                  std::string::npos);
+    }
+
+    // -------- /api/me/totp/confirm : wrong code -> 400 --------
+    {
+        Json::Value body;
+        body["code"] = "000000";
+        auto req  = buildReq(drogon::Post, "/api/me/totp/confirm",
+                             vincentCookie, &body);
+        auto resp = sendSync(client, req);
+        ASSERT_TRUE(resp);
+        EXPECT_EQ(resp->statusCode(), drogon::k400BadRequest);
+    }
+
+    // -------- /api/me/totp/confirm : correct code -> 200 --------
+    {
+        Json::Value body;
+        body["code"] = makeCurrentTotp(enrolledSecret);
+        auto req  = buildReq(drogon::Post, "/api/me/totp/confirm",
+                             vincentCookie, &body);
+        auto resp = sendSync(client, req);
+        ASSERT_TRUE(resp);
+        ASSERT_EQ(resp->statusCode(), drogon::k200OK);
+        auto j = parseJson(resp);
+        EXPECT_TRUE(j["totpEnabled"].asBool());
+    }
+
+    // -------- /api/me reflects totpEnabled=true --------
+    {
+        auto req  = buildReq(drogon::Get, "/api/me", vincentCookie);
+        auto resp = sendSync(client, req);
+        ASSERT_EQ(resp->statusCode(), drogon::k200OK);
+        auto j = parseJson(resp);
+        EXPECT_TRUE(j["totpEnabled"].asBool());
+    }
+
+    // -------- /api/me/totp/enroll while already enrolled -> 409 --------
+    {
+        auto req  = buildReq(drogon::Post, "/api/me/totp/enroll",
+                             vincentCookie);
+        auto resp = sendSync(client, req);
+        ASSERT_EQ(resp->statusCode(), drogon::k409Conflict);
+        auto j = parseJson(resp);
+        EXPECT_EQ(j["error"].asString(), "already_enrolled");
+    }
+
+    // -------- Login without TOTP code now fails (totp_required) --------
+    {
+        Json::Value body;
+        body["username"] = "vincent";
+        body["password"] = "viewer-pw-1234567";
+        auto req  = buildReq(drogon::Post, "/api/login", {}, &body);
+        auto resp = sendSync(client, req);
+        ASSERT_EQ(resp->statusCode(), drogon::k401Unauthorized);
+        auto j = parseJson(resp);
+        EXPECT_EQ(j["error"].asString(), "totp_required");
+    }
+
+    // -------- Login with wrong TOTP -> 401 totp_required --------
+    {
+        Json::Value body;
+        body["username"] = "vincent";
+        body["password"] = "viewer-pw-1234567";
+        body["totp"]     = "000000";
+        auto req  = buildReq(drogon::Post, "/api/login", {}, &body);
+        auto resp = sendSync(client, req);
+        ASSERT_EQ(resp->statusCode(), drogon::k401Unauthorized);
+        auto j = parseJson(resp);
+        EXPECT_EQ(j["error"].asString(), "totp_required");
+    }
+
+    // -------- Login with correct TOTP -> 200 + cookie --------
+    std::string vincentMfaCookie;
+    {
+        Json::Value body;
+        body["username"] = "vincent";
+        body["password"] = "viewer-pw-1234567";
+        body["totp"]     = makeCurrentTotp(enrolledSecret);
+        auto req  = buildReq(drogon::Post, "/api/login", {}, &body);
+        auto resp = sendSync(client, req);
+        ASSERT_EQ(resp->statusCode(), drogon::k200OK);
+        vincentMfaCookie = extractSessionCookie(resp);
+        EXPECT_EQ(vincentMfaCookie.size(), 64u);
+    }
+
+    // -------- /api/me/totp/disable : missing code -> 400 --------
+    {
+        auto req  = buildReq(drogon::Post, "/api/me/totp/disable",
+                             vincentMfaCookie);
+        auto resp = sendSync(client, req);
+        EXPECT_EQ(resp->statusCode(), drogon::k400BadRequest);
+    }
+
+    // -------- /api/me/totp/disable : wrong code -> 401 --------
+    {
+        Json::Value body;
+        body["code"] = "000000";
+        auto req  = buildReq(drogon::Post, "/api/me/totp/disable",
+                             vincentMfaCookie, &body);
+        auto resp = sendSync(client, req);
+        EXPECT_EQ(resp->statusCode(), drogon::k401Unauthorized);
+    }
+
+    // -------- /api/me/totp/disable : correct code -> 200 --------
+    {
+        Json::Value body;
+        body["code"] = makeCurrentTotp(enrolledSecret);
+        auto req  = buildReq(drogon::Post, "/api/me/totp/disable",
+                             vincentMfaCookie, &body);
+        auto resp = sendSync(client, req);
+        ASSERT_EQ(resp->statusCode(), drogon::k200OK);
+        auto j = parseJson(resp);
+        EXPECT_FALSE(j["totpEnabled"].asBool());
+    }
+
+    // -------- Subsequent login no longer requires TOTP --------
+    {
+        Json::Value body;
+        body["username"] = "vincent";
+        body["password"] = "viewer-pw-1234567";
+        auto req  = buildReq(drogon::Post, "/api/login", {}, &body);
+        auto resp = sendSync(client, req);
+        ASSERT_EQ(resp->statusCode(), drogon::k200OK);
+        EXPECT_FALSE(extractSessionCookie(resp).empty());
     }
 }

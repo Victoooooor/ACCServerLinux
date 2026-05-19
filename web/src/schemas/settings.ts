@@ -12,6 +12,13 @@ import { z } from 'zod';
 export const SettingsSchema = z.object({
   configVersion: z.number().int().default(1),
   serverName: z.string(),
+  // The three password fields use the "leave blank to keep current" pattern
+  // (mirrors accweb's settings.vue and the controller-side scrubber in
+  // controller/src/api/instances/dto.cpp::stripPasswordsFromResponse). The
+  // controller scrubs passwords to "" on GET; the SPA shows them as empty
+  // placeholders; on PUT, an empty field tells the controller to keep the
+  // existing on-disk value (service.cpp::mergePasswordsFromExisting), and
+  // a non-empty field overwrites. Validation MUST therefore accept "".
   password: z.string(),
   adminPassword: z.string(),
   spectatorPassword: z.string(),

@@ -187,15 +187,23 @@ InstanceSummary InstanceSummary::fromJson(const Json::Value& v)
 Json::Value InstanceDetail::toJson() const
 {
     Json::Value j = summary.toJson();   // start from the summary shape
+
+    // Scrub the three settings passwords before serialising. We work on a
+    // local copy so the in-memory struct is unchanged for any caller that
+    // might inspect it after toJson (tests do this). See dto.hpp for the
+    // rationale behind the empty-string sentinel choice.
+    acc::instance::InstanceConfig safeCfg = config;
+    stripPasswordsFromResponse(safeCfg);
+
     // Render config as a single nested object — mirrors the request shape.
     Json::Value cfg(Json::objectValue);
-    cfg["configuration"] = acc::instance::toJson(config.configuration);
-    cfg["settings"]      = acc::instance::toJson(config.settings);
-    cfg["event"]         = acc::instance::toJson(config.event);
-    cfg["eventRules"]    = acc::instance::toJson(config.eventRules);
-    cfg["entrylist"]     = acc::instance::toJson(config.entrylist);
-    cfg["assistRules"]   = acc::instance::toJson(config.assistRules);
-    cfg["bop"]           = acc::instance::toJson(config.bop);
+    cfg["configuration"] = acc::instance::toJson(safeCfg.configuration);
+    cfg["settings"]      = acc::instance::toJson(safeCfg.settings);
+    cfg["event"]         = acc::instance::toJson(safeCfg.event);
+    cfg["eventRules"]    = acc::instance::toJson(safeCfg.eventRules);
+    cfg["entrylist"]     = acc::instance::toJson(safeCfg.entrylist);
+    cfg["assistRules"]   = acc::instance::toJson(safeCfg.assistRules);
+    cfg["bop"]           = acc::instance::toJson(safeCfg.bop);
     j["config"] = std::move(cfg);
 
     if (containerId.has_value()) {
@@ -254,6 +262,24 @@ InstanceDetail InstanceDetail::fromJson(const Json::Value& v)
         d.sidecarContainerId = v["sidecarContainerId"].asString();
     }
     return d;
+}
+
+// ---------------------------------------------------------------------------
+// Password scrubbing for response shaping
+// ---------------------------------------------------------------------------
+
+void stripPasswordsFromResponse(acc::instance::InstanceConfig& cfg)
+{
+    // Empty string is the "leave current value alone" sentinel on the
+    // request side too — see merge logic in service.cpp::updateConfig.
+    cfg.settings.password.clear();
+    cfg.settings.adminPassword.clear();
+    cfg.settings.spectatorPassword.clear();
+}
+
+void stripPasswordsFromResponse(InstanceDetail& detail)
+{
+    stripPasswordsFromResponse(detail.config);
 }
 
 }  // namespace acc::api::instances

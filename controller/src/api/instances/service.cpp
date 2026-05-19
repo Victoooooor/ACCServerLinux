@@ -167,6 +167,24 @@ bool isValidInstanceName(std::string_view name)
     return true;
 }
 
+void mergePasswordsFromExisting(
+    acc::instance::SettingsConfig&       incoming,
+    const acc::instance::SettingsConfig& existing)
+{
+    // Empty string in the wire payload = "leave the current value alone".
+    // See dto.hpp::stripPasswordsFromResponse for the rationale; this is
+    // the symmetric write-side handling.
+    if (incoming.password.empty()) {
+        incoming.password = existing.password;
+    }
+    if (incoming.adminPassword.empty()) {
+        incoming.adminPassword = existing.adminPassword;
+    }
+    if (incoming.spectatorPassword.empty()) {
+        incoming.spectatorPassword = existing.spectatorPassword;
+    }
+}
+
 acc::docker::ContainerCreateSpec buildAccContainerSpec(
     std::string_view      instanceId,
     std::string_view      accImage,
@@ -683,6 +701,24 @@ drogon::Task<void> InstanceService::updateConfig(
     acc::instance::InstanceConfig updated = cfg;
     updated.configuration.udpPort = row->udpPort;
     updated.configuration.tcpPort = row->tcpPort;
+
+    // "Leave password unchanged" merge — the SPA receives passwords scrubbed
+    // to "" via stripPasswordsFromResponse and round-trips them empty on
+    // save. Read the on-disk SettingsConfig and back-fill any empty
+    // password field with the existing value before write. Non-empty fields
+    // in the incoming payload overwrite. Skip merge if the read fails (e.g.
+    // first PUT after a crash that wiped settings.json) — in that case the
+    // PUT acts as a full replacement, which is the only safe interpretation
+    // when the prior state is unrecoverable.
+    try {
+        auto existing = acc::instance::readInstanceConfig(row->configDir);
+        mergePasswordsFromExisting(updated.settings, existing.settings);
+    } catch (const std::exception& ex) {
+        LOG_WARN << "updateConfig: readInstanceConfig failed for "
+                 << row->configDir
+                 << ": " << ex.what()
+                 << " — skipping password merge (full replacement)";
+    }
 
     acc::instance::writeInstanceConfig(row->configDir, updated);
 

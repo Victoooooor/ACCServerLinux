@@ -619,6 +619,164 @@ TEST_F(InstanceServiceTest, UpdateConfigPreservesAllocatedPorts)
     EXPECT_EQ(onDisk.configuration.tcpPort, d.summary.tcpPort);
 }
 
+// audit-security.md F4 + "leave blank to keep current" pattern.
+//
+// Verifies the full lifecycle: create-with-passwords -> on-disk reflects ABC ->
+// updateConfig with all three password fields EMPTY preserves ABC on disk
+// (frontend will send empty after viewing the scrubbed GET response) ->
+// updateConfig with non-empty XYZ overwrites on disk.
+TEST_F(InstanceServiceTest,
+       UpdateConfigEmptyPasswordKeepsExistingAndNonEmptyOverwrites)
+{
+    auto req = makeRequest("pw-merge");
+    req.config.settings.password          = "ABC-join";
+    req.config.settings.adminPassword     = "ABC-admin";
+    req.config.settings.spectatorPassword = "ABC-spec";
+    auto d = drogon::sync_wait(service_->create(req, ownerId_));
+    drogon::sync_wait(service_->start(d.summary.id));
+    drogon::sync_wait(service_->stop(d.summary.id));
+
+    // ---- Sanity: passwords landed on disk during create() ----
+    {
+        auto onDisk = acc::instance::readInstanceConfig(
+            configRoot_ / d.summary.id);
+        EXPECT_EQ(onDisk.settings.password,          "ABC-join");
+        EXPECT_EQ(onDisk.settings.adminPassword,     "ABC-admin");
+        EXPECT_EQ(onDisk.settings.spectatorPassword, "ABC-spec");
+    }
+
+    // ---- updateConfig with all three password fields empty ----
+    // This is what the SPA sends after a viewer/admin opens the form: the
+    // GET response had passwords scrubbed to "", the user changes something
+    // else (e.g. serverName), the empty passwords come back to the
+    // controller — merge must restore ABC.
+    {
+        auto cfg = d.config;
+        cfg.settings.serverName        = "renamed-but-keep-passwords";
+        cfg.settings.password          = "";
+        cfg.settings.adminPassword     = "";
+        cfg.settings.spectatorPassword = "";
+        drogon::sync_wait(service_->updateConfig(d.summary.id, cfg));
+
+        auto onDisk = acc::instance::readInstanceConfig(
+            configRoot_ / d.summary.id);
+        EXPECT_EQ(onDisk.settings.serverName,        "renamed-but-keep-passwords");
+        EXPECT_EQ(onDisk.settings.password,          "ABC-join");
+        EXPECT_EQ(onDisk.settings.adminPassword,     "ABC-admin");
+        EXPECT_EQ(onDisk.settings.spectatorPassword, "ABC-spec");
+    }
+
+    // ---- updateConfig with non-empty new passwords ----
+    // Now the user actually typed new values in the form: those must
+    // overwrite the on-disk values.
+    {
+        auto cfg = d.config;
+        cfg.settings.password          = "XYZ-join";
+        cfg.settings.adminPassword     = "XYZ-admin";
+        cfg.settings.spectatorPassword = "XYZ-spec";
+        drogon::sync_wait(service_->updateConfig(d.summary.id, cfg));
+
+        auto onDisk = acc::instance::readInstanceConfig(
+            configRoot_ / d.summary.id);
+        EXPECT_EQ(onDisk.settings.password,          "XYZ-join");
+        EXPECT_EQ(onDisk.settings.adminPassword,     "XYZ-admin");
+        EXPECT_EQ(onDisk.settings.spectatorPassword, "XYZ-spec");
+    }
+
+    // ---- Mixed: one new, two empty ----
+    // Verify field independence — only the field with a non-empty incoming
+    // value is overwritten, the other two stay XYZ from the previous step.
+    {
+        auto cfg = d.config;
+        cfg.settings.password          = "";          // keep XYZ-join
+        cfg.settings.adminPassword     = "newAdmin";  // overwrite
+        cfg.settings.spectatorPassword = "";          // keep XYZ-spec
+        drogon::sync_wait(service_->updateConfig(d.summary.id, cfg));
+
+        auto onDisk = acc::instance::readInstanceConfig(
+            configRoot_ / d.summary.id);
+        EXPECT_EQ(onDisk.settings.password,          "XYZ-join");
+        EXPECT_EQ(onDisk.settings.adminPassword,     "newAdmin");
+        EXPECT_EQ(onDisk.settings.spectatorPassword, "XYZ-spec");
+    }
+}
+
+// audit-security.md F4 — passwords MUST NOT be echoed back in any read
+// response. The DTO scrubber is the single source of truth, so we test
+// it directly here; the GET-config handler uses the standalone-overload
+// (covered by handlers e2e), GET-instance uses the InstanceDetail
+// overload (covered here).
+TEST(InstanceServiceFreeHelpers,
+     InstanceDetailToJsonStripsSettingsPasswords)
+{
+    InstanceDetail d;
+    d.summary.id        = "abc";
+    d.summary.name      = "n";
+    d.summary.status    = "stopped";
+    d.summary.udpPort   = 9231;
+    d.summary.tcpPort   = 9232;
+    d.summary.createdAt = 0;
+    d.config.settings.serverName        = "S";
+    d.config.settings.password          = "join-pw";
+    d.config.settings.adminPassword     = "admin-pw";
+    d.config.settings.spectatorPassword = "spec-pw";
+
+    auto j = d.toJson();
+    ASSERT_TRUE(j.isMember("config"));
+    ASSERT_TRUE(j["config"].isMember("settings"));
+    const auto& s = j["config"]["settings"];
+    EXPECT_EQ(s["password"].asString(),          "");
+    EXPECT_EQ(s["adminPassword"].asString(),     "");
+    EXPECT_EQ(s["spectatorPassword"].asString(), "");
+
+    // Non-password fields are preserved.
+    EXPECT_EQ(s["serverName"].asString(), "S");
+
+    // Source struct is unchanged (defensive copy inside toJson).
+    EXPECT_EQ(d.config.settings.password,          "join-pw");
+    EXPECT_EQ(d.config.settings.adminPassword,     "admin-pw");
+    EXPECT_EQ(d.config.settings.spectatorPassword, "spec-pw");
+}
+
+TEST(InstanceServiceFreeHelpers, MergePasswordsFromExistingHonoursEmptySentinel)
+{
+    acc::instance::SettingsConfig existing;
+    existing.password          = "old-join";
+    existing.adminPassword     = "old-admin";
+    existing.spectatorPassword = "old-spec";
+
+    // All empty -> all three restored from existing.
+    {
+        acc::instance::SettingsConfig incoming;   // defaults -> all ""
+        mergePasswordsFromExisting(incoming, existing);
+        EXPECT_EQ(incoming.password,          "old-join");
+        EXPECT_EQ(incoming.adminPassword,     "old-admin");
+        EXPECT_EQ(incoming.spectatorPassword, "old-spec");
+    }
+
+    // All non-empty -> none touched.
+    {
+        acc::instance::SettingsConfig incoming;
+        incoming.password          = "new-join";
+        incoming.adminPassword     = "new-admin";
+        incoming.spectatorPassword = "new-spec";
+        mergePasswordsFromExisting(incoming, existing);
+        EXPECT_EQ(incoming.password,          "new-join");
+        EXPECT_EQ(incoming.adminPassword,     "new-admin");
+        EXPECT_EQ(incoming.spectatorPassword, "new-spec");
+    }
+
+    // Mixed (only adminPassword provided).
+    {
+        acc::instance::SettingsConfig incoming;
+        incoming.adminPassword = "only-admin";
+        mergePasswordsFromExisting(incoming, existing);
+        EXPECT_EQ(incoming.password,          "old-join");
+        EXPECT_EQ(incoming.adminPassword,     "only-admin");
+        EXPECT_EQ(incoming.spectatorPassword, "old-spec");
+    }
+}
+
 // =========================================================================
 // Free helpers
 // =========================================================================

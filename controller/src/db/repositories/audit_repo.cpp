@@ -126,4 +126,84 @@ std::vector<AuditEntry> auditByResource(Connection& c,
     return out;
 }
 
+namespace {
+
+// Build a WHERE clause containing only the active filters. We always emit
+// `?1 IS NULL OR <col> = ?1`-style fragments so the SQL string is stable
+// (improves prepared-statement cache behaviour) and the bound parameter
+// indices are positional + predictable regardless of which filters are
+// active. SQLite short-circuits the `?N IS NULL` half when the bind is
+// non-null, so this costs nothing at runtime vs dynamically composing the
+// WHERE — and it keeps the SQL strictly parameterised, with no string
+// concatenation paths to audit.
+constexpr std::string_view kSqlFindWhere =
+    " WHERE (?1 IS NULL OR action   = ?1)"
+    "   AND (?2 IS NULL OR user_id  = ?2)"
+    "   AND (?3 IS NULL OR resource = ?3)";
+
+constexpr std::string_view kSqlFindSelect =
+    "SELECT id, user_id, action, resource, ip, ts, details "
+    "FROM audit_log";
+
+constexpr std::string_view kSqlFindOrderLimit =
+    " ORDER BY ts DESC, id DESC LIMIT ?4 OFFSET ?5;";
+
+constexpr std::string_view kSqlCountSelect =
+    "SELECT COUNT(*) FROM audit_log";
+
+// Compose the SELECT / COUNT once at TU-init time. std::string here so the
+// concatenation runs in static-init, not on every call.
+const std::string kSqlFind =
+    std::string{kSqlFindSelect} + std::string{kSqlFindWhere}
+    + std::string{kSqlFindOrderLimit};
+const std::string kSqlCount =
+    std::string{kSqlCountSelect} + std::string{kSqlFindWhere} + ";";
+
+// Bind the three optional filter parameters at indices 1..3. Centralised
+// so findAudit() and countAudit() can't drift out of sync.
+void bindFilters(Statement&                       s,
+                 const std::optional<std::string>& action,
+                 const std::optional<int64_t>&     userId,
+                 const std::optional<std::string>& resource)
+{
+    s.bindOptText(1, action);
+    s.bindOptInt (2, userId);
+    s.bindOptText(3, resource);
+}
+
+}  // namespace
+
+std::vector<AuditEntry> findAudit(
+    Connection&                       c,
+    const std::optional<std::string>& action,
+    const std::optional<int64_t>&     userId,
+    const std::optional<std::string>& resource,
+    int                               limit,
+    int                               offset)
+{
+    auto stmt = c.prepare(kSqlFind);
+    bindFilters(stmt, action, userId, resource);
+    stmt.bindInt(4, limit);
+    stmt.bindInt(5, offset);
+
+    std::vector<AuditEntry> out;
+    out.reserve(static_cast<std::size_t>(limit > 0 ? limit : 0));
+    while (stmt.step()) {
+        out.push_back(parseAuditRow(stmt));
+    }
+    return out;
+}
+
+int64_t countAudit(
+    Connection&                       c,
+    const std::optional<std::string>& action,
+    const std::optional<int64_t>&     userId,
+    const std::optional<std::string>& resource)
+{
+    auto stmt = c.prepare(kSqlCount);
+    bindFilters(stmt, action, userId, resource);
+    if (!stmt.step()) return 0;
+    return stmt.columnInt(0);
+}
+
 }  // namespace acc::db

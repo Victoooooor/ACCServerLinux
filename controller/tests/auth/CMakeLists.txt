@@ -16,18 +16,25 @@ add_executable(controller_auth_tests
     session_test.cpp
     rate_limit_test.cpp
     endpoints_test.cpp
+    totp_test.cpp
 )
 
 target_compile_definitions(controller_auth_tests PRIVATE
     ACC_CONTROLLER_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
 )
 
+# liboath is consumed PRIVATE by controller_auth; the totp_test TU calls
+# oath_totp_generate / oath_base32_* directly to manufacture deterministic
+# round-trip codes, so it needs its own link line for the same target.
+# pkg_check_modules(OATH ...) was invoked by src/auth/CMakeLists.txt and
+# defines the imported target PkgConfig::OATH at parent scope.
 target_link_libraries(controller_auth_tests
     PRIVATE
         controller_auth
         controller_db
         Drogon::Drogon
         controller_warnings
+        PkgConfig::OATH
 )
 
 if(TARGET GTest::gtest_main)

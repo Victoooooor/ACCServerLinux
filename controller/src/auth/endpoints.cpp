@@ -7,6 +7,7 @@
 #include "auth/password.hpp"
 #include "auth/rate_limit.hpp"
 #include "auth/session.hpp"
+#include "auth/totp.hpp"
 #include "db/connection.hpp"
 #include "db/repositories/audit_repo.hpp"
 #include "db/repositories/login_attempts_repo.hpp"
@@ -26,10 +27,12 @@
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <regex>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 
 namespace acc::auth {
@@ -168,6 +171,91 @@ Json::Value userToJson(const acc::db::User& u)
     return j;
 }
 
+// --- pending TOTP enrolment store ---------------------------------------
+//
+// Why an in-memory map (not the DB)?
+//   The pending secret is a transient artefact: it lives between the
+//   /api/me/totp/enroll call (which mints + returns it to the client for
+//   QR rendering) and the /api/me/totp/confirm call (which verifies the
+//   client typed in a working code, *then* persists it to users.totp_secret).
+//   Persisting it before confirmation would leave half-set state in the
+//   DB on disk if the client never finishes the flow — a perfectly valid
+//   secret that no one has the QR for.
+//
+// Eviction:
+//   Each entry carries an expiry (10 min from creation). takePending()
+//   silently drops expired entries; enroll() also opportunistically GCs
+//   the whole map before inserting. The map is keyed by user id, so a
+//   user that calls /enroll twice gets the second secret (overwriting
+//   the first — the previous QR becomes unusable, which is the correct
+//   security behaviour: only one in-flight enrolment per account).
+//
+// Threading:
+//   Single mutex around the map. Lookups are O(1) amortised and contention
+//   is negligible (every operation runs once per user per enrolment).
+struct PendingEnrol {
+    std::string secret;            // base32-encoded; never logged
+    int64_t     expiresAt{0};      // unix epoch seconds
+};
+
+std::mutex                                       g_pendingMu;
+std::unordered_map<int64_t, PendingEnrol>        g_pendingByUser;
+
+// 10 minutes — enough time for the user to scan a QR and type a code,
+// short enough that an abandoned enrolment can't sit forever.
+constexpr int64_t kPendingTtlSec = 10 * 60;
+
+void pendingGcLocked(int64_t now)
+{
+    for (auto it = g_pendingByUser.begin(); it != g_pendingByUser.end(); ) {
+        if (it->second.expiresAt <= now) {
+            // Best-effort wipe before drop. Secret strings are small (32
+            // chars); the std::string's destructor will release the
+            // underlying buffer, but we overwrite first to reduce the
+            // window during which a freed heap chunk still holds bytes.
+            std::fill(it->second.secret.begin(), it->second.secret.end(), '\0');
+            it = g_pendingByUser.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void putPending(int64_t userId, std::string secret, int64_t now)
+{
+    std::lock_guard lock{g_pendingMu};
+    pendingGcLocked(now);
+    PendingEnrol p;
+    p.secret    = std::move(secret);
+    p.expiresAt = now + kPendingTtlSec;
+    g_pendingByUser[userId] = std::move(p);
+}
+
+std::optional<std::string> takePending(int64_t userId, int64_t now)
+{
+    std::lock_guard lock{g_pendingMu};
+    pendingGcLocked(now);
+    auto it = g_pendingByUser.find(userId);
+    if (it == g_pendingByUser.end()) return std::nullopt;
+    if (it->second.expiresAt <= now) {
+        g_pendingByUser.erase(it);
+        return std::nullopt;
+    }
+    std::string s = it->second.secret;
+    // Note: we leave the entry intact so a failed confirm doesn't lose
+    // the secret — the user can retry typing the code without re-enrolling.
+    return s;
+}
+
+void clearPending(int64_t userId)
+{
+    std::lock_guard lock{g_pendingMu};
+    auto it = g_pendingByUser.find(userId);
+    if (it == g_pendingByUser.end()) return;
+    std::fill(it->second.secret.begin(), it->second.secret.end(), '\0');
+    g_pendingByUser.erase(it);
+}
+
 // --- endpoint implementations -------------------------------------------
 //
 // All endpoint handlers are free functions that close over a shared
@@ -241,22 +329,42 @@ void handleLogin(const HandlerCtx&                                   ctx,
         return;
     }
 
-    // TOTP gate: required iff the user has a secret AND role >= mod.
-    // Viewers are exempt from 2FA to keep onboarding light; admins and
-    // mods that have set a secret must present a code. The actual TOTP
-    // verifier is in totp.cpp (optional module — see header comment).
-    // Until that module lands, we *require* the absence of a totp_secret
-    // for admin/mod login. If a secret is present and TOTP isn't shipped
-    // yet, deny rather than silently accept.
+    // TOTP gate: required iff the user has a secret on record. Any
+    // enrolled user MUST present a valid code on every login regardless
+    // of role — we don't carve viewers out, because a viewer who took
+    // the trouble to enrol clearly wants the extra factor.
+    //
+    // Failure mode: we return 401 with `{"error":"totp_required"}` for
+    // BOTH "missing code" and "wrong code". Distinguishing the two would
+    // tell an attacker that password + username were valid (they passed
+    // the bcrypt check) which is precisely the info MFA exists to deny.
     const bool requires2fa =
-        (user->role != acc::db::Role::Viewer) &&
         user->totpSecret.has_value() && !user->totpSecret->empty();
     if (requires2fa) {
-        // TOTP-not-yet-shipped path: surfaces a clear error so operators
-        // and CI know the deficiency rather than thinking 2FA is silent-on.
-        cb(makeJsonError(drogon::k501NotImplemented,
-                         "totp required but not yet supported by this build"));
-        return;
+        const bool bodyHasTotp =
+            (*body).isMember("totp") && (*body)["totp"].isString();
+        bool totpOk = false;
+        if (bodyHasTotp) {
+            const std::string code = (*body)["totp"].asString();
+            totpOk = totp::verifyCode(*user->totpSecret, code);
+        }
+        if (!totpOk) {
+            // Count the failed TOTP attempt against the rate limiter and
+            // emit an audit row. Note we DO NOT call recordAttempt(true)
+            // for a password-correct-but-TOTP-wrong login — from the
+            // limiter's POV this is still a failed authentication.
+            limiter.recordAttempt(ip.value_or(std::string{}), /*success=*/false);
+            auditor.loginFailed(username, ip,
+                                std::string{"totp_required"});
+            // Status 401; body matches the password-failure case in
+            // information content — same JSON shape (`error` key).
+            Json::Value out;
+            out["error"] = "totp_required";
+            auto resp = drogon::HttpResponse::newHttpJsonResponse(out);
+            resp->setStatusCode(drogon::k401Unauthorized);
+            cb(resp);
+            return;
+        }
     }
 
     // Success path: mint session + cookie.
@@ -656,6 +764,203 @@ void handleChangeRole(const HandlerCtx&                                   /*ctx*
     cb(resp);
 }
 
+// ---------------------------------------------------------------------------
+// TOTP enrolment lifecycle: enroll -> confirm -> (eventually) disable.
+//
+// Why three endpoints rather than one "set secret" call?
+//   Because the server has to generate the secret (the client cannot be
+//   trusted to pick high-entropy bytes), but we must NOT persist that
+//   secret to the DB before the client has demonstrated they can produce
+//   valid codes from it — otherwise a network glitch between enroll and
+//   confirm leaves the user locked out with a working secret on disk that
+//   no one has the QR for. The pending-store + confirm dance covers the
+//   round-trip with a 10-minute safety window.
+//
+// Auth model: all three endpoints require an authenticated session. None
+// of them require admin/mod role — every user manages their own MFA.
+// ---------------------------------------------------------------------------
+
+// POST /api/me/totp/enroll
+void handleTotpEnroll(const HandlerCtx&                                   /*ctx*/,
+                      const drogon::HttpRequestPtr&                        req,
+                      std::function<void(const drogon::HttpResponsePtr&)>&& cb)
+{
+    auto conn = connectionFromRequest(req);
+    auto uid  = userIdFromRequest(req);
+    if (!conn || !uid.has_value()) {
+        cb(makeJsonError(drogon::k500InternalServerError,
+                         "auth context missing"));
+        return;
+    }
+    auto user = acc::db::findUserById(*conn, *uid);
+    if (!user.has_value()) {
+        cb(makeJsonError(drogon::k404NotFound, "user not found"));
+        return;
+    }
+    // Already-enrolled users must explicitly disable before re-enrolling
+    // — protects against an accidental re-enrol clobbering a working
+    // secret. 409 (Conflict) communicates "your current state forbids
+    // this action" more precisely than 400 (which means "bad request").
+    if (user->totpSecret.has_value() && !user->totpSecret->empty()) {
+        Json::Value out;
+        out["error"] = "already_enrolled";
+        auto resp = drogon::HttpResponse::newHttpJsonResponse(out);
+        resp->setStatusCode(drogon::k409Conflict);
+        cb(resp);
+        return;
+    }
+
+    std::string secret;
+    try {
+        secret = totp::generateSecret();
+    } catch (const std::exception& ex) {
+        // Generation failure means either RAND_bytes failed (PRNG broken)
+        // or liboath init failed. Both are infrastructure problems, not
+        // user-facing — surface as 500 and let the operator investigate.
+        // We intentionally don't echo `ex.what()` into the JSON response;
+        // the message could contain liboath error-code text we'd rather
+        // see only in our own logs.
+        LOG_WARN << "totp/enroll: generateSecret failed: " << ex.what();
+        cb(makeJsonError(drogon::k500InternalServerError,
+                         "totp enrolment unavailable"));
+        return;
+    }
+
+    const int64_t now = realtimeClock()();
+    putPending(*uid, secret, now);
+
+    Json::Value out;
+    out["secret"]          = secret;
+    out["provisioningUri"] = totp::provisioningUri(secret, user->username);
+    auto resp = drogon::HttpResponse::newHttpJsonResponse(out);
+    resp->setStatusCode(drogon::k200OK);
+    cb(resp);
+}
+
+// POST /api/me/totp/confirm  — body: {"code":"123456"}
+void handleTotpConfirm(const HandlerCtx&                                   /*ctx*/,
+                       const drogon::HttpRequestPtr&                        req,
+                       std::function<void(const drogon::HttpResponsePtr&)>&& cb)
+{
+    auto conn = connectionFromRequest(req);
+    auto uid  = userIdFromRequest(req);
+    if (!conn || !uid.has_value()) {
+        cb(makeJsonError(drogon::k500InternalServerError,
+                         "auth context missing"));
+        return;
+    }
+
+    auto body = parseJsonBody(req);
+    if (!body.has_value() ||
+        !(*body).isMember("code") || !(*body)["code"].isString()) {
+        cb(makeJsonError(drogon::k400BadRequest, "code required"));
+        return;
+    }
+    const std::string code = (*body)["code"].asString();
+
+    const int64_t now = realtimeClock()();
+    auto pending = takePending(*uid, now);
+    if (!pending.has_value()) {
+        // No active enrolment OR it expired. 400 ("bad request") fits
+        // better than 404 because the resource isn't a thing the user
+        // can introspect — it's an in-flight protocol state.
+        cb(makeJsonError(drogon::k400BadRequest, "no pending enrolment"));
+        return;
+    }
+
+    if (!totp::verifyCode(*pending, code)) {
+        // Pending entry stays intact (takePending doesn't remove it on
+        // happy path either — only on expiry). Caller can retry without
+        // re-enrolling. 400 + plain message; we do NOT echo the code
+        // back in the error body (would log into proxies).
+        cb(makeJsonError(drogon::k400BadRequest, "invalid code"));
+        return;
+    }
+
+    // Verified — persist to DB and drop the pending entry.
+    constexpr std::string_view kSqlUpdate =
+        "UPDATE users SET totp_secret = ?1 WHERE id = ?2;";
+    auto s = conn->prepare(kSqlUpdate);
+    s.bindText(1, *pending);
+    s.bindInt (2, *uid);
+    s.step();
+
+    clearPending(*uid);
+
+    Auditor auditor{*conn};
+    auditor.userAction(*uid, *uid, "totp.enrolled", peerIp(req));
+
+    Json::Value out;
+    out["status"]       = "ok";
+    out["totpEnabled"]  = true;
+    auto resp = drogon::HttpResponse::newHttpJsonResponse(out);
+    resp->setStatusCode(drogon::k200OK);
+    cb(resp);
+}
+
+// POST /api/me/totp/disable  — body: {"code":"123456"}
+//
+// We require a valid current TOTP code to disable. Forbids "stolen
+// session cookie + click 'disable MFA'" attacks: the attacker has the
+// browser session but not the authenticator app, so they can't disarm
+// the second factor without it.
+void handleTotpDisable(const HandlerCtx&                                   /*ctx*/,
+                       const drogon::HttpRequestPtr&                        req,
+                       std::function<void(const drogon::HttpResponsePtr&)>&& cb)
+{
+    auto conn = connectionFromRequest(req);
+    auto uid  = userIdFromRequest(req);
+    if (!conn || !uid.has_value()) {
+        cb(makeJsonError(drogon::k500InternalServerError,
+                         "auth context missing"));
+        return;
+    }
+    auto user = acc::db::findUserById(*conn, *uid);
+    if (!user.has_value()) {
+        cb(makeJsonError(drogon::k404NotFound, "user not found"));
+        return;
+    }
+    if (!user->totpSecret.has_value() || user->totpSecret->empty()) {
+        // Nothing to disable. 400 communicates the state mismatch without
+        // leaking whether someone else has TOTP set — the caller IS the
+        // user in question, so no information leak risk here.
+        cb(makeJsonError(drogon::k400BadRequest, "totp not enrolled"));
+        return;
+    }
+
+    auto body = parseJsonBody(req);
+    if (!body.has_value() ||
+        !(*body).isMember("code") || !(*body)["code"].isString()) {
+        cb(makeJsonError(drogon::k400BadRequest, "code required"));
+        return;
+    }
+    const std::string code = (*body)["code"].asString();
+    if (!totp::verifyCode(*user->totpSecret, code)) {
+        cb(makeJsonError(drogon::k401Unauthorized, "invalid code"));
+        return;
+    }
+
+    constexpr std::string_view kSqlUpdate =
+        "UPDATE users SET totp_secret = NULL WHERE id = ?1;";
+    auto s = conn->prepare(kSqlUpdate);
+    s.bindInt(1, *uid);
+    s.step();
+
+    // Also drop any pending enrolment so the next /enroll call starts
+    // fresh — leaving a stale pending entry around would be a footgun.
+    clearPending(*uid);
+
+    Auditor auditor{*conn};
+    auditor.userAction(*uid, *uid, "totp.disabled", peerIp(req));
+
+    Json::Value out;
+    out["status"]      = "ok";
+    out["totpEnabled"] = false;
+    auto resp = drogon::HttpResponse::newHttpJsonResponse(out);
+    resp->setStatusCode(drogon::k200OK);
+    cb(resp);
+}
+
 }  // namespace
 
 void registerAuthRoutes(drogon::HttpAppFramework& app, EndpointDeps deps)
@@ -710,6 +1015,33 @@ void registerAuthRoutes(drogon::HttpAppFramework& app, EndpointDeps deps)
             handleMe(*ctx, req, std::move(cb));
         },
         {drogon::Get, "acc::auth::RequireAuth"});
+
+    // TOTP enrolment lifecycle — all require an authenticated session,
+    // none require admin/mod role. Order matters for readability only;
+    // Drogon registers them independently.
+    app.registerHandler(
+        "/api/me/totp/enroll",
+        [ctx](const drogon::HttpRequestPtr&                       req,
+              std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+            handleTotpEnroll(*ctx, req, std::move(cb));
+        },
+        {drogon::Post, "acc::auth::RequireAuth"});
+
+    app.registerHandler(
+        "/api/me/totp/confirm",
+        [ctx](const drogon::HttpRequestPtr&                       req,
+              std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+            handleTotpConfirm(*ctx, req, std::move(cb));
+        },
+        {drogon::Post, "acc::auth::RequireAuth"});
+
+    app.registerHandler(
+        "/api/me/totp/disable",
+        [ctx](const drogon::HttpRequestPtr&                       req,
+              std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
+            handleTotpDisable(*ctx, req, std::move(cb));
+        },
+        {drogon::Post, "acc::auth::RequireAuth"});
 
     // Admin endpoints — RequireAdmin enforces role.
     app.registerHandler(

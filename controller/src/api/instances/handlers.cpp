@@ -296,6 +296,14 @@ drogon::Task<drogon::HttpResponsePtr> doGetConfig(
         if (!c.has_value()) {
             co_return makeError(drogon::k404NotFound, "instance not found");
         }
+        // Scrub passwords before serialising (audit-security.md F4 — viewer
+        // role must not be able to read back the ACC admin/join/spec
+        // passwords). The SPA reads the empty strings as "unchanged" and
+        // re-sends them empty on PUT; the service-layer merge restores the
+        // on-disk values. See dto.hpp for the empty-string-sentinel
+        // rationale and service.cpp::mergePasswordsFromExisting for the
+        // restore step.
+        stripPasswordsFromResponse(*c);
         Json::Value cfg(Json::objectValue);
         cfg["configuration"] = acc::instance::toJson(c->configuration);
         cfg["settings"]      = acc::instance::toJson(c->settings);

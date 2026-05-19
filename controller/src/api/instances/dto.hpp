@@ -91,4 +91,35 @@ struct InstanceDetail {
     [[nodiscard]] static InstanceDetail fromJson(const Json::Value& v);
 };
 
+// ---------------------------------------------------------------------------
+// Response-side scrubbing for SettingsConfig.password / .adminPassword /
+// .spectatorPassword.
+//
+// Why: GET /api/instances/{id} and GET /api/instances/{id}/config are
+// readable by any viewer+ user. Echoing the three plaintext per-instance
+// ACC passwords back in those responses lets a read-only operator recover
+// the in-game admin password — the same vulnerability as accweb's F4
+// (audit-security.md, "Read-only users can `GET /api/instance/:id/export`
+// and recover the per-instance ACC `AdminPassword`/`Password`/
+// `SpectatorPassword` in plaintext"). The /export equivalent was fixed at
+// the export endpoint; here we close the matching hole on the config
+// read paths.
+//
+// Sentinel choice: we use the empty string ("") rather than a literal
+// marker like "<<UNCHANGED>>". Rationale:
+//   * The on-disk SettingsConfig fields default to "" in the C++ struct,
+//     so "" already has the natural meaning "no value provided".
+//   * accweb's settings.vue used the same empty-string convention.
+//   * One less magic constant to maintain on the wire and one less
+//     parsing branch on the client (any empty -> keep current).
+//   * If an operator wants to clear a password entirely they can't do it
+//     through this form, which is fine — clearing an ACC admin password
+//     would disable the only in-game admin path and is almost always a
+//     mistake; the operator can edit settings.json directly on disk for
+//     that corner case.
+//
+// Called from InstanceDetail::toJson() and from the GET-config handler.
+void stripPasswordsFromResponse(InstanceDetail& detail);
+void stripPasswordsFromResponse(acc::instance::InstanceConfig& cfg);
+
 }  // namespace acc::api::instances

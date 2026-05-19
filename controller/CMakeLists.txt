@@ -94,6 +94,14 @@ if(NOT jsoncpp_FOUND)
     pkg_check_modules(JSONCPP REQUIRED IMPORTED_TARGET jsoncpp)
 endif()
 
+# liboath (oath-toolkit) — REQUIRED for TOTP. Declared at root so the
+# imported target PkgConfig::OATH is visible to every subdir, including
+# tests/auth/ which links against it directly to generate deterministic
+# codes for round-trip tests.
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(OATH REQUIRED IMPORTED_TARGET liboath)
+message(STATUS "liboath found via pkg-config (${OATH_VERSION})")
+
 # ---------- Feature OBJECT libraries ----------
 # Each feature lives in its own subdir as an OBJECT library and is composed
 # into controller_core below. Add new feature subdirs the same way.
@@ -105,6 +113,7 @@ add_subdirectory(src/auth)
 add_subdirectory(src/lazytainer)
 add_subdirectory(src/ws)
 add_subdirectory(src/api/instances)
+add_subdirectory(src/api/audit)
 
 # ---------- Library: controller_core ----------
 # Keep handlers/business logic in a library so tests can link against it
@@ -127,6 +136,7 @@ target_link_libraries(controller_core
         controller_lazytainer
         controller_ws
         controller_api_instances
+        controller_api_audit
     PRIVATE
         controller_warnings
 )

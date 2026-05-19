@@ -223,6 +223,8 @@ function TextField({
   disabled,
   type = 'text',
   placeholder,
+  autoComplete,
+  helpText,
 }: {
   form: FormType
   name: Path<InstanceFormValues>
@@ -231,6 +233,14 @@ function TextField({
   disabled?: boolean
   type?: 'text' | 'password'
   placeholder?: string
+  // Passed straight through to the underlying <input>. Use "new-password"
+  // on password fields to stop browsers autofilling the user's account
+  // password into instance-config inputs (see Settings tab passwords).
+  autoComplete?: string
+  // Persistent helper text rendered under the input. The tooltip-style
+  // FieldHint hides behind a "?" affordance; helpText is for prose we
+  // want visible by default (e.g. password "leave blank" mechanics).
+  helpText?: string
 }): React.ReactElement {
   const id = `f-${name.replace(/\./g, '-')}`
   const err = getErrorMessage(form, name)
@@ -245,9 +255,15 @@ function TextField({
         type={type}
         placeholder={placeholder}
         disabled={disabled}
+        autoComplete={autoComplete}
         aria-invalid={!!err}
         {...form.register(name)}
       />
+      {helpText && (
+        <p className="text-muted-foreground text-[11px] leading-snug">
+          {helpText}
+        </p>
+      )}
       {err && (
         <p role="alert" className="text-destructive text-xs">
           {err}
@@ -469,26 +485,52 @@ function SettingsTab({ form }: { form: FormType }) {
           options={CAR_GROUPS}
           hint="Restricts entrants to a single GT class, or FreeForAll for mixed grids."
         />
+        {/*
+         * Password fields use the "leave blank to keep current" pattern.
+         * Background:
+         *   * The controller scrubs all three passwords to "" before
+         *     returning a config (audit-security.md F4 — viewers were
+         *     previously able to recover the ACC admin password from
+         *     GET /api/instances/{id}). See
+         *     controller/src/api/instances/dto.cpp::stripPasswordsFromResponse.
+         *   * On PUT, the controller back-fills any empty password field
+         *     with the existing on-disk value
+         *     (controller/src/api/instances/service.cpp::mergePasswordsFromExisting).
+         *   * The frontend therefore submits "" to mean "do not change",
+         *     and the user types a new value to overwrite.
+         *
+         * autoComplete="new-password" stops the browser autofilling the
+         * operator's own account password into an instance config field.
+         */}
         <TextField
           form={form}
           name="config.settings.password"
           label="Server password"
           type="password"
-          hint="Leave blank to keep current. Required to join when set."
+          autoComplete="new-password"
+          placeholder="Leave blank to keep current"
+          hint="Required to join when set."
+          helpText="Empty submits to backend as ‘keep current’."
         />
         <TextField
           form={form}
           name="config.settings.adminPassword"
           label="Admin password"
           type="password"
+          autoComplete="new-password"
+          placeholder="Leave blank to keep current"
           hint="Allows in-game admin commands."
+          helpText="Empty submits to backend as ‘keep current’."
         />
         <TextField
           form={form}
           name="config.settings.spectatorPassword"
           label="Spectator password"
           type="password"
+          autoComplete="new-password"
+          placeholder="Leave blank to keep current"
           hint="Spectators bypass car-slot limits."
+          helpText="Empty submits to backend as ‘keep current’."
         />
         <TextField
           form={form}

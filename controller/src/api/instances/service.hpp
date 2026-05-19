@@ -265,4 +265,18 @@ private:
 // Matches the auth/endpoints.cpp username policy. Public for tests.
 [[nodiscard]] bool isValidInstanceName(std::string_view name);
 
+// Merge "leave password unchanged" sentinel values from an incoming PUT
+// body into the existing on-disk SettingsConfig. The contract is:
+//   * incoming.<pw> empty  -> overwrite with existing.<pw>
+//   * incoming.<pw> non-empty -> keep incoming.<pw>
+// Applied to password, adminPassword, spectatorPassword. The empty-string
+// sentinel is the wire-protocol counterpart of the response-side scrubber
+// in dto.cpp::stripPasswordsFromResponse — see that comment for why the
+// empty string is the sentinel of choice.
+//
+// Public for tests; the service uses it inside updateConfig().
+void mergePasswordsFromExisting(
+    acc::instance::SettingsConfig&       incoming,
+    const acc::instance::SettingsConfig& existing);
+
 }  // namespace acc::api::instances

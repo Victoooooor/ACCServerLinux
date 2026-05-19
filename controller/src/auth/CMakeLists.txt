@@ -7,8 +7,10 @@
 #
 # Dependencies:
 #   * Drogon: cookies, HTTP filters, request/response, jsoncpp.
-#   * OpenSSL::Crypto: RAND_bytes for session-id entropy.
+#   * OpenSSL::Crypto: RAND_bytes for session-id + TOTP-secret entropy.
 #   * libxcrypt (`-lcrypt`): bcrypt via crypt_r / crypt_gensalt_rn.
+#   * liboath (oath-toolkit): RFC 6238 TOTP via oath_totp_validate /
+#                              oath_base32_{encode,decode}.
 #
 # libxcrypt is provided by the system on every modern Linux distro:
 #   * Debian/Ubuntu: `apt install libcrypt-dev`
@@ -18,6 +20,12 @@
 # so we discover via pkg-config (works everywhere libxcrypt ships a .pc
 # file, which is everywhere it ships). Fall back to plain `-lcrypt` if
 # pkg-config isn't installed.
+#
+# liboath ships a .pc file (`liboath`) on every distro that packages
+# oath-toolkit (`liboath-dev` on Debian/Ubuntu, `oath-toolkit` on Arch,
+# `liboath-devel` on Fedora). We discover via pkg-config; if it's
+# missing the configure step fails loudly so an operator sees the
+# missing package immediately rather than at link time.
 
 # Reuse PkgConfig if the root already required it (jsoncpp path); else load.
 find_package(PkgConfig QUIET)
@@ -46,11 +54,17 @@ if(NOT _crypt_link_target)
                    "falling back to plain -lcrypt link")
 endif()
 
+# liboath: pkg_check_modules call lives in the root CMakeLists.txt so the
+# imported target PkgConfig::OATH is visible in tests/auth/ as well. The
+# TOTP code path is security-critical — root makes it REQUIRED with no
+# silent degradation.
+
 add_library(controller_auth OBJECT
     password.hpp     password.cpp
     session.hpp      session.cpp
     rate_limit.hpp   rate_limit.cpp
     audit.hpp        audit.cpp
+    totp.hpp         totp.cpp
     middleware.hpp   middleware.cpp
     endpoints.hpp    endpoints.cpp
 )
@@ -69,4 +83,5 @@ target_link_libraries(controller_auth
         ${_crypt_link_target}         # libxcrypt for bcrypt
     PRIVATE
         controller_warnings
+        PkgConfig::OATH               # liboath: TOTP + base32
 )

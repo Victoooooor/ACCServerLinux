@@ -59,4 +59,29 @@ int64_t insertAudit(Connection& c, const AuditEntry& e);
                                                      std::string_view resource,
                                                      int              limit);
 
+// Filtered + paginated query for the /api/audit list endpoint. Any of the
+// three filter arguments may be std::nullopt (== "no filter on this
+// column"); the remaining ones are AND-combined. Results are ordered the
+// same way recentAudit() orders them (ts DESC, id DESC for stable paging
+// when many rows share the same epoch second). `offset` and `limit` are
+// bound as SQL parameters so callers don't have to worry about injection —
+// the handler clamps `limit` upstream.
+[[nodiscard]] std::vector<AuditEntry> findAudit(
+    Connection&                       c,
+    const std::optional<std::string>& action,
+    const std::optional<int64_t>&     userId,
+    const std::optional<std::string>& resource,
+    int                               limit,
+    int                               offset);
+
+// Total row count matching the same filter set as findAudit(). The UI uses
+// this to render "page N of M" — making it filter-aware means the pager
+// matches what the user is currently looking at rather than the size of
+// the whole table.
+[[nodiscard]] int64_t countAudit(
+    Connection&                       c,
+    const std::optional<std::string>& action,
+    const std::optional<int64_t>&     userId,
+    const std::optional<std::string>& resource);
+
 }  // namespace acc::db

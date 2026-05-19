@@ -15,6 +15,7 @@
 // Everything that is testable lives in src/wiring/ or one of the subsystem
 // libraries — this file is a coordinator only.
 
+#include "api/audit/handlers.hpp"
 #include "api/health.hpp"
 #include "api/instances/handlers.hpp"
 #include "api/instances/service.hpp"
@@ -228,6 +229,12 @@ int main(int /*argc*/, char* /*argv*/[])
         acc::api::instances::Dependencies deps;
         deps.service = &instanceService;
         acc::api::instances::registerInstanceRoutes(app, deps);
+    }
+
+    // Audit log routes (admin-only, RBAC enforced inside handlers).
+    {
+        acc::api::audit::Dependencies deps;
+        acc::api::audit::registerAuditRoutes(app, deps);
     }
 
     // WS log streaming — controller auto-registers via DrObject, only its

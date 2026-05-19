@@ -1,0 +1,682 @@
+// SPDX-License-Identifier: MIT
+//
+// Unit tests for InstanceService.
+//
+// Strategy:
+//   * IDockerClient and ISidecarManager are abstract interfaces declared
+//     in api/instances/service.hpp specifically so we can inject in-process
+//     fakes here without touching the real Docker daemon or the real
+//     lazytainer image. The fakes record every call (kind + arg snapshot)
+//     so the test can verify both the happy path and the rollback paths.
+//   * Real SQLite + real on-disk config writes: those layers are already
+//     covered by their own tests; here we want to assert that the service
+//     wires them together correctly (port allocated, row inserted,
+//     directory populated). Using the real implementations keeps the
+//     integration honest — a mock SQLite would let regressions slip past
+//     the schema constraints.
+//   * Coroutines are driven via drogon::sync_wait so we don't have to
+//     stand up an event loop. The Docker fake returns ready Tasks
+//     (co_return) so sync_wait completes synchronously.
+
+#include "api/instances/dto.hpp"
+#include "api/instances/service.hpp"
+
+#include "db/connection.hpp"
+#include "db/migrations.hpp"
+#include "db/repositories/instances_repo.hpp"
+#include "db/repositories/users_repo.hpp"
+
+#include "docker/errors.hpp"
+#include "docker/types.hpp"
+
+#include "instance/config.hpp"
+#include "instance/config_io.hpp"
+
+#include "lazytainer/config.hpp"
+
+#include <drogon/utils/coroutine.h>
+
+#include <gtest/gtest.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <unistd.h>
+#include <utility>
+#include <vector>
+
+namespace fs = std::filesystem;
+using namespace acc::api::instances;
+
+// =========================================================================
+// Fakes
+// =========================================================================
+
+namespace {
+
+// Path resolution helper for the migrations directory — same trick used
+// by tests/db and tests/auth so this test binary can run from any cwd.
+fs::path findMigrationsDir()
+{
+    fs::path here = fs::current_path();
+    for (int i = 0; i < 8; ++i) {
+        if (fs::exists(here / "migrations" / "0001_initial.sql")) {
+            return here / "migrations";
+        }
+        if (!here.has_parent_path() || here.parent_path() == here) break;
+        here = here.parent_path();
+    }
+#ifdef ACC_CONTROLLER_SOURCE_DIR
+    return fs::path{ACC_CONTROLLER_SOURCE_DIR} / "migrations";
+#else
+    return fs::path{"migrations"};
+#endif
+}
+
+fs::path makeTempRoot(std::string_view prefix)
+{
+    static std::atomic<int> counter{0};
+    std::random_device rd;
+    auto suffix = std::to_string(rd()) + "_"
+                + std::to_string(::getpid()) + "_"
+                + std::to_string(++counter);
+    auto p = fs::temp_directory_path()
+           / (std::string{prefix} + suffix);
+    fs::create_directories(p);
+    return p;
+}
+
+// ------------ FakeDockerClient ------------
+//
+// Records each call so tests can introspect. createContainer's response can
+// be customised (return container-id, or throw a configured exception) so
+// the rollback path is exercisable without monkey-patching.
+class FakeDockerClient : public IDockerClient {
+public:
+    struct Call {
+        std::string verb;
+        std::string id;
+    };
+
+    std::vector<Call> calls;
+    std::optional<acc::docker::ContainerCreateSpec> lastCreateSpec;
+
+    // Configurable behaviour for createContainer.
+    std::function<acc::docker::ContainerInspectResult(
+        const acc::docker::ContainerCreateSpec&)> createImpl =
+        [](const acc::docker::ContainerCreateSpec& spec) {
+            acc::docker::ContainerInspectResult r;
+            r.id   = "container-" + spec.name;
+            r.name = spec.name;
+            return r;
+        };
+
+    drogon::Task<acc::docker::ContainerInspectResult> createContainer(
+        const acc::docker::ContainerCreateSpec& spec) override
+    {
+        calls.push_back({"create", spec.name});
+        lastCreateSpec = spec;
+        co_return createImpl(spec);
+    }
+    drogon::Task<void> startContainer(std::string_view id) override
+    {
+        calls.push_back({"start", std::string{id}});
+        co_return;
+    }
+    drogon::Task<void> stopContainer(std::string_view id,
+                                     std::chrono::seconds /*grace*/) override
+    {
+        calls.push_back({"stop", std::string{id}});
+        co_return;
+    }
+    drogon::Task<void> pauseContainer(std::string_view id) override
+    {
+        calls.push_back({"pause", std::string{id}});
+        co_return;
+    }
+    drogon::Task<void> unpauseContainer(std::string_view id) override
+    {
+        calls.push_back({"unpause", std::string{id}});
+        co_return;
+    }
+    drogon::Task<void> removeContainer(std::string_view id, bool /*force*/) override
+    {
+        calls.push_back({"remove", std::string{id}});
+        co_return;
+    }
+    drogon::Task<acc::docker::ContainerInspectResult> inspectContainer(
+        std::string_view id) override
+    {
+        calls.push_back({"inspect", std::string{id}});
+        acc::docker::ContainerInspectResult r;
+        r.id = std::string{id};
+        co_return r;
+    }
+};
+
+// ------------ FakeSidecarManager ------------
+class FakeSidecarManager : public ISidecarManager {
+public:
+    struct Call {
+        std::string verb;
+        std::string id;
+    };
+    std::vector<Call> calls;
+
+    std::function<std::string(const acc::lazytainer::SidecarConfig&)> spawnImpl =
+        [](const acc::lazytainer::SidecarConfig& cfg) {
+            return std::string{"sidecar-"} + cfg.instanceId;
+        };
+
+    drogon::Task<std::string> spawn(
+        const acc::lazytainer::SidecarConfig& cfg) override
+    {
+        calls.push_back({"spawn", cfg.instanceId});
+        co_return spawnImpl(cfg);
+    }
+    drogon::Task<void> destroy(std::string_view sidecarId) override
+    {
+        calls.push_back({"destroy", std::string{sidecarId}});
+        co_return;
+    }
+    drogon::Task<std::string> recreate(
+        std::string_view oldSidecarId,
+        const acc::lazytainer::SidecarConfig& newCfg) override
+    {
+        calls.push_back({"recreate", std::string{oldSidecarId}});
+        co_return std::string{"sidecar-"} + newCfg.instanceId;
+    }
+};
+
+// ------------ Test fixture ------------
+class InstanceServiceTest : public ::testing::Test {
+protected:
+    void SetUp() override
+    {
+        dbDir_     = makeTempRoot("acc_svc_db_");
+        configRoot_ = makeTempRoot("acc_svc_cfg_");
+        dbPath_    = dbDir_ / "test.db";
+        conn_      = std::make_shared<acc::db::Connection>(dbPath_);
+        acc::db::Migrator mig{*conn_, findMigrationsDir()};
+        mig.applyAll();
+
+        // Seed a user so ownerUserId references resolve.
+        acc::db::User u{};
+        u.username     = "owner-alice";
+        u.passwordHash = "$2b$12$abcdefghijklmnopqrstuv";
+        u.role         = acc::db::Role::Admin;
+        u.createdAt    = 1;
+        ownerId_       = acc::db::insertUser(*conn_, u);
+
+        fake_docker_  = std::make_unique<FakeDockerClient>();
+        fake_sidecar_ = std::make_unique<FakeSidecarManager>();
+
+        deps_.connectionFactory = [this] { return conn_; };
+        deps_.docker            = fake_docker_.get();
+        deps_.sidecar           = fake_sidecar_.get();
+        deps_.configRoot        = configRoot_;
+        deps_.accImage          = "acc-server-wine:test";
+        deps_.maxPortSlots      = 100;
+        deps_.basePort          = 9231;
+        deps_.now               = [] { return std::int64_t{42}; };
+
+        service_ = std::make_unique<InstanceService>(deps_);
+    }
+
+    void TearDown() override
+    {
+        service_.reset();
+        conn_.reset();
+        std::error_code ec;
+        fs::remove_all(dbDir_, ec);
+        fs::remove_all(configRoot_, ec);
+    }
+
+    // Build a minimal valid CreateInstanceRequest.
+    CreateInstanceRequest makeRequest(std::string name = "race-1")
+    {
+        CreateInstanceRequest r;
+        r.name = std::move(name);
+        r.config.settings.serverName = "Test Server";
+        r.config.event.track         = "imola";
+        return r;
+    }
+
+    fs::path                                  dbDir_;
+    fs::path                                  configRoot_;
+    fs::path                                  dbPath_;
+    std::shared_ptr<acc::db::Connection>      conn_;
+    std::int64_t                              ownerId_{0};
+    std::unique_ptr<FakeDockerClient>         fake_docker_;
+    std::unique_ptr<FakeSidecarManager>       fake_sidecar_;
+    ServiceDeps                               deps_;
+    std::unique_ptr<InstanceService>          service_;
+};
+
+}  // namespace
+
+// =========================================================================
+// create() — happy path
+// =========================================================================
+
+TEST_F(InstanceServiceTest, CreateHappyPathAllocatesPortWritesConfigInsertsRow)
+{
+    auto detail = drogon::sync_wait(
+        service_->create(makeRequest("happy"), ownerId_));
+
+    // ---- DTO shape ----
+    EXPECT_FALSE(detail.summary.id.empty());
+    EXPECT_EQ(detail.summary.name, "happy");
+    EXPECT_EQ(detail.summary.status, "created");
+    EXPECT_EQ(detail.summary.udpPort, 9231);   // first slot for basePort=9231
+    EXPECT_EQ(detail.summary.tcpPort, 9232);
+    EXPECT_EQ(detail.summary.ownerUsername, std::string{"owner-alice"});
+    ASSERT_TRUE(detail.containerId.has_value());
+    EXPECT_FALSE(detail.containerId->empty());
+    ASSERT_TRUE(detail.sidecarContainerId.has_value());
+    EXPECT_FALSE(detail.sidecarContainerId->empty());
+
+    // ---- DB row ----
+    auto row = acc::db::findInstanceById(*conn_, detail.summary.id);
+    ASSERT_TRUE(row.has_value());
+    EXPECT_EQ(row->name, "happy");
+    EXPECT_EQ(row->status, "created");
+    EXPECT_EQ(row->udpPort, 9231);
+    EXPECT_EQ(row->tcpPort, 9232);
+    EXPECT_EQ(row->createdAt, 42);
+    EXPECT_EQ(row->updatedAt, 42);
+    EXPECT_EQ(row->ownerUserId, ownerId_);
+
+    // ---- Docker side-effects ----
+    ASSERT_GE(fake_docker_->calls.size(), 1u);
+    EXPECT_EQ(fake_docker_->calls.front().verb, "create");
+    // Container NOT started (architecture: create=stopped state).
+    for (const auto& c : fake_docker_->calls) {
+        EXPECT_NE(c.verb, "start") << "create() must NOT start the container";
+    }
+
+    // ---- Sidecar side-effects ----
+    ASSERT_EQ(fake_sidecar_->calls.size(), 1u);
+    EXPECT_EQ(fake_sidecar_->calls.front().verb, "spawn");
+    EXPECT_EQ(fake_sidecar_->calls.front().id, detail.summary.id);
+
+    // ---- On-disk config ----
+    auto cfgDir = configRoot_ / detail.summary.id;
+    EXPECT_TRUE(fs::exists(cfgDir / "settings.json"));
+    EXPECT_TRUE(fs::exists(cfgDir / "configuration.json"));
+    auto onDisk = acc::instance::readInstanceConfig(cfgDir);
+    EXPECT_EQ(onDisk.configuration.udpPort, 9231);
+    EXPECT_EQ(onDisk.configuration.tcpPort, 9232);
+    EXPECT_EQ(onDisk.settings.serverName, "Test Server");
+}
+
+TEST_F(InstanceServiceTest, CreateRefusesEmptyServerName)
+{
+    auto req = makeRequest("empty-server-name");
+    req.config.settings.serverName = "";
+    EXPECT_THROW({
+        drogon::sync_wait(service_->create(req, ownerId_));
+    }, InstanceConflictError);
+}
+
+TEST_F(InstanceServiceTest, CreateRefusesDuplicateName)
+{
+    drogon::sync_wait(service_->create(makeRequest("dup"), ownerId_));
+    EXPECT_THROW({
+        drogon::sync_wait(service_->create(makeRequest("dup"), ownerId_));
+    }, InstanceConflictError);
+}
+
+// =========================================================================
+// create() — rollback on failure
+// =========================================================================
+
+TEST_F(InstanceServiceTest, CreateRollsBackOnDockerCreateFailure)
+{
+    // Configure the fake to throw on createContainer.
+    fake_docker_->createImpl =
+        [](const acc::docker::ContainerCreateSpec&)
+            -> acc::docker::ContainerInspectResult {
+            throw acc::docker::DockerServerError(500, "internal", "boom");
+        };
+
+    EXPECT_THROW({
+        drogon::sync_wait(service_->create(makeRequest("doomed"), ownerId_));
+    }, acc::docker::DockerError);
+
+    // Sidecar was NOT created (we throw before reaching spawn).
+    EXPECT_EQ(fake_sidecar_->calls.size(), 0u);
+
+    // DB row was NOT inserted.
+    EXPECT_FALSE(acc::db::findInstanceByName(*conn_, "doomed").has_value());
+
+    // The next allocateNextPortPair call still hands out 9231/9232 — i.e.
+    // the failed allocation did NOT consume the port pair.
+    auto next = acc::db::allocateNextPortPair(*conn_, 9231, 100);
+    ASSERT_TRUE(next.has_value());
+    EXPECT_EQ(next->first, 9231);
+    EXPECT_EQ(next->second, 9232);
+
+    // Config dir was cleaned up (best-effort rollback removed it). Because
+    // the writeInstanceConfig happens BEFORE createContainer, we expect the
+    // rollback's remove_all() to have deleted it. We can't address it by
+    // uuid (id not returned on failure), but we can verify the configRoot
+    // is otherwise empty / contains nothing left behind.
+    int leftover = 0;
+    for (const auto& e : fs::directory_iterator(configRoot_)) {
+        (void)e;
+        ++leftover;
+    }
+    EXPECT_EQ(leftover, 0);
+}
+
+TEST_F(InstanceServiceTest, CreateRollsBackOnSidecarSpawnFailure)
+{
+    fake_sidecar_->spawnImpl =
+        [](const acc::lazytainer::SidecarConfig&) -> std::string {
+            throw std::runtime_error("sidecar exploded");
+        };
+
+    EXPECT_THROW({
+        drogon::sync_wait(service_->create(makeRequest("sidecar-doom"),
+                                            ownerId_));
+    }, std::exception);
+
+    // The container was created — and must have been removed by rollback.
+    bool sawRemove = false;
+    for (const auto& c : fake_docker_->calls) {
+        if (c.verb == "remove") sawRemove = true;
+    }
+    EXPECT_TRUE(sawRemove)
+        << "rollback must remove the container after sidecar failure";
+
+    // DB row absent.
+    EXPECT_FALSE(acc::db::findInstanceByName(*conn_,
+                                              "sidecar-doom").has_value());
+}
+
+// =========================================================================
+// State transitions
+// =========================================================================
+
+TEST_F(InstanceServiceTest, StartTransitionsCreatedToRunning)
+{
+    auto d = drogon::sync_wait(service_->create(makeRequest("s1"), ownerId_));
+    drogon::sync_wait(service_->start(d.summary.id));
+    auto row = acc::db::findInstanceById(*conn_, d.summary.id);
+    ASSERT_TRUE(row.has_value());
+    EXPECT_EQ(row->status, "running");
+}
+
+TEST_F(InstanceServiceTest, StartRefusesAlreadyRunning)
+{
+    auto d = drogon::sync_wait(service_->create(makeRequest("s2"), ownerId_));
+    drogon::sync_wait(service_->start(d.summary.id));
+    EXPECT_THROW({
+        drogon::sync_wait(service_->start(d.summary.id));
+    }, InstanceConflictError);
+}
+
+TEST_F(InstanceServiceTest, StartRefusesPausedInstance)
+{
+    auto d = drogon::sync_wait(service_->create(makeRequest("s3"), ownerId_));
+    drogon::sync_wait(service_->start(d.summary.id));
+    drogon::sync_wait(service_->pause(d.summary.id));
+    EXPECT_THROW({
+        drogon::sync_wait(service_->start(d.summary.id));
+    }, InstanceConflictError);
+}
+
+TEST_F(InstanceServiceTest, PauseRefusesAlreadyPaused)
+{
+    auto d = drogon::sync_wait(service_->create(makeRequest("p1"), ownerId_));
+    drogon::sync_wait(service_->start(d.summary.id));
+    drogon::sync_wait(service_->pause(d.summary.id));
+    EXPECT_THROW({
+        drogon::sync_wait(service_->pause(d.summary.id));
+    }, InstanceConflictError);
+}
+
+TEST_F(InstanceServiceTest, PauseRefusesStoppedInstance)
+{
+    auto d = drogon::sync_wait(service_->create(makeRequest("p2"), ownerId_));
+    // Never started -> status="created"; pause must refuse.
+    EXPECT_THROW({
+        drogon::sync_wait(service_->pause(d.summary.id));
+    }, InstanceConflictError);
+}
+
+TEST_F(InstanceServiceTest, WakeRefusesNonPausedInstance)
+{
+    auto d = drogon::sync_wait(service_->create(makeRequest("w1"), ownerId_));
+    EXPECT_THROW({
+        drogon::sync_wait(service_->wake(d.summary.id));
+    }, InstanceConflictError);
+
+    drogon::sync_wait(service_->start(d.summary.id));
+    EXPECT_THROW({
+        drogon::sync_wait(service_->wake(d.summary.id));
+    }, InstanceConflictError);
+}
+
+TEST_F(InstanceServiceTest, WakeTransitionsPausedToRunning)
+{
+    auto d = drogon::sync_wait(service_->create(makeRequest("w2"), ownerId_));
+    drogon::sync_wait(service_->start(d.summary.id));
+    drogon::sync_wait(service_->pause(d.summary.id));
+    drogon::sync_wait(service_->wake(d.summary.id));
+    auto row = acc::db::findInstanceById(*conn_, d.summary.id);
+    ASSERT_TRUE(row.has_value());
+    EXPECT_EQ(row->status, "running");
+}
+
+TEST_F(InstanceServiceTest, StopOnStoppedInstanceIsNoOp)
+{
+    auto d = drogon::sync_wait(service_->create(makeRequest("st1"), ownerId_));
+    drogon::sync_wait(service_->start(d.summary.id));
+    drogon::sync_wait(service_->stop(d.summary.id));
+
+    // Clear the docker call log; re-running stop must NOT touch docker.
+    const auto callsBefore = fake_docker_->calls.size();
+    drogon::sync_wait(service_->stop(d.summary.id));
+    EXPECT_EQ(fake_docker_->calls.size(), callsBefore)
+        << "stop on already-stopped instance must be a no-op";
+}
+
+TEST_F(InstanceServiceTest, StopFromPausedTransitionsToStopped)
+{
+    auto d = drogon::sync_wait(service_->create(makeRequest("st2"), ownerId_));
+    drogon::sync_wait(service_->start(d.summary.id));
+    drogon::sync_wait(service_->pause(d.summary.id));
+    drogon::sync_wait(service_->stop(d.summary.id));
+    auto row = acc::db::findInstanceById(*conn_, d.summary.id);
+    ASSERT_TRUE(row.has_value());
+    EXPECT_EQ(row->status, "stopped");
+}
+
+TEST_F(InstanceServiceTest, NotFoundExceptionsForUnknownId)
+{
+    EXPECT_THROW({
+        drogon::sync_wait(service_->start("no-such-id"));
+    }, InstanceNotFound);
+    EXPECT_THROW({
+        drogon::sync_wait(service_->pause("no-such-id"));
+    }, InstanceNotFound);
+    EXPECT_THROW({
+        drogon::sync_wait(service_->wake("no-such-id"));
+    }, InstanceNotFound);
+    EXPECT_THROW({
+        drogon::sync_wait(service_->stop("no-such-id"));
+    }, InstanceNotFound);
+}
+
+// =========================================================================
+// remove()
+// =========================================================================
+
+TEST_F(InstanceServiceTest, RemoveEnsuresStoppedBeforeRemoving)
+{
+    auto d = drogon::sync_wait(service_->create(makeRequest("rm1"), ownerId_));
+    drogon::sync_wait(service_->start(d.summary.id));
+    fake_docker_->calls.clear();
+    fake_sidecar_->calls.clear();
+
+    const bool ok = drogon::sync_wait(service_->remove(d.summary.id));
+    EXPECT_TRUE(ok);
+
+    // Sequence: stop docker container -> destroy sidecar -> remove docker container.
+    int posStop = -1, posRemove = -1;
+    bool sawSidecarDestroy = false;
+    for (std::size_t i = 0; i < fake_docker_->calls.size(); ++i) {
+        if (fake_docker_->calls[i].verb == "stop")
+            posStop   = static_cast<int>(i);
+        if (fake_docker_->calls[i].verb == "remove")
+            posRemove = static_cast<int>(i);
+    }
+    for (const auto& c : fake_sidecar_->calls) {
+        if (c.verb == "destroy") sawSidecarDestroy = true;
+    }
+    EXPECT_GE(posStop, 0)   << "running instance must be stopped first";
+    EXPECT_GE(posRemove, 0) << "container must be removed";
+    EXPECT_LT(posStop, posRemove);
+    EXPECT_TRUE(sawSidecarDestroy);
+
+    // DB row gone.
+    EXPECT_FALSE(acc::db::findInstanceById(*conn_, d.summary.id).has_value());
+
+    // Config directory gone.
+    EXPECT_FALSE(fs::exists(configRoot_ / d.summary.id));
+}
+
+TEST_F(InstanceServiceTest, RemoveOnUnknownIdReturnsFalse)
+{
+    EXPECT_FALSE(drogon::sync_wait(service_->remove("no-such-id")));
+}
+
+TEST_F(InstanceServiceTest, RemoveSkipsStopForCreatedInstance)
+{
+    auto d = drogon::sync_wait(service_->create(makeRequest("rm2"), ownerId_));
+    fake_docker_->calls.clear();
+    drogon::sync_wait(service_->remove(d.summary.id));
+
+    // Created instance was never started; remove must NOT call stop.
+    for (const auto& c : fake_docker_->calls) {
+        EXPECT_NE(c.verb, "stop")
+            << "remove on created-but-not-started instance must skip stop";
+    }
+}
+
+// =========================================================================
+// updateConfig
+// =========================================================================
+
+TEST_F(InstanceServiceTest, UpdateConfigRefusedWhileRunning)
+{
+    auto d = drogon::sync_wait(service_->create(makeRequest("u1"), ownerId_));
+    drogon::sync_wait(service_->start(d.summary.id));
+    auto cfg = d.config;
+    cfg.settings.serverName = "new name";
+    EXPECT_THROW({
+        drogon::sync_wait(service_->updateConfig(d.summary.id, cfg));
+    }, InstanceConflictError);
+}
+
+TEST_F(InstanceServiceTest, UpdateConfigAllowedWhilePaused)
+{
+    auto d = drogon::sync_wait(service_->create(makeRequest("u2"), ownerId_));
+    drogon::sync_wait(service_->start(d.summary.id));
+    drogon::sync_wait(service_->pause(d.summary.id));
+    auto cfg = d.config;
+    cfg.settings.serverName = "paused-rename";
+    drogon::sync_wait(service_->updateConfig(d.summary.id, cfg));
+
+    auto onDisk = acc::instance::readInstanceConfig(configRoot_ / d.summary.id);
+    EXPECT_EQ(onDisk.settings.serverName, "paused-rename");
+}
+
+TEST_F(InstanceServiceTest, UpdateConfigPreservesAllocatedPorts)
+{
+    auto d = drogon::sync_wait(service_->create(makeRequest("u3"), ownerId_));
+    drogon::sync_wait(service_->start(d.summary.id));
+    drogon::sync_wait(service_->stop(d.summary.id));
+    // Caller posts a config where they clobbered the port — service must
+    // restore the allocated value before write.
+    auto cfg = d.config;
+    cfg.configuration.udpPort = 1;
+    cfg.configuration.tcpPort = 2;
+    drogon::sync_wait(service_->updateConfig(d.summary.id, cfg));
+
+    auto onDisk = acc::instance::readInstanceConfig(configRoot_ / d.summary.id);
+    EXPECT_EQ(onDisk.configuration.udpPort, d.summary.udpPort);
+    EXPECT_EQ(onDisk.configuration.tcpPort, d.summary.tcpPort);
+}
+
+// =========================================================================
+// Free helpers
+// =========================================================================
+
+TEST(InstanceServiceFreeHelpers, GenerateInstanceUuidIsUnique)
+{
+    auto a = generateInstanceUuid();
+    auto b = generateInstanceUuid();
+    EXPECT_NE(a, b);
+    EXPECT_EQ(a.size(), 36u);          // 8-4-4-4-12 with dashes
+    EXPECT_EQ(a[8],  '-');
+    EXPECT_EQ(a[13], '-');
+    EXPECT_EQ(a[18], '-');
+    EXPECT_EQ(a[23], '-');
+    // Version nibble at offset 14 (after "xxxxxxxx-xxxx-") must be '4'.
+    EXPECT_EQ(a[14], '4');
+}
+
+TEST(InstanceServiceFreeHelpers, BuildAccContainerSpecCarriesLazytainerLabel)
+{
+    auto spec = buildAccContainerSpec(
+        "abc-id", "test-image:1", 9231, 9232,
+        fs::path{"/tmp/cfg"}, fs::path{});
+    auto it = spec.labels.find("lazytainer.group");
+    ASSERT_NE(it, spec.labels.end());
+    EXPECT_EQ(it->second, "abc-id");
+}
+
+TEST(InstanceServiceFreeHelpers, BuildAccContainerSpecHostNetwork)
+{
+    auto spec = buildAccContainerSpec(
+        "id", "img", 9231, 9232, fs::path{"/cfg"}, fs::path{});
+    ASSERT_TRUE(spec.networkMode.has_value());
+    EXPECT_EQ(*spec.networkMode, "host");
+}
+
+TEST(InstanceServiceFreeHelpers, BuildAccContainerSpecMountsConfigDirRW)
+{
+    auto spec = buildAccContainerSpec(
+        "id", "img", 9231, 9232, fs::path{"/cfg/abc"}, fs::path{});
+    bool found = false;
+    for (const auto& m : spec.mounts) {
+        if (m.target == "/opt/server/cfg") {
+            EXPECT_EQ(m.source, "/cfg/abc");
+            EXPECT_FALSE(m.readOnly);
+            EXPECT_EQ(m.type, "bind");
+            found = true;
+        }
+    }
+    EXPECT_TRUE(found);
+}
+
+TEST(InstanceServiceFreeHelpers, IsValidInstanceNameMatchesAuthPolicy)
+{
+    EXPECT_TRUE(isValidInstanceName("ok"));
+    EXPECT_TRUE(isValidInstanceName("race-night-1.0_alpha"));
+    EXPECT_FALSE(isValidInstanceName(""));
+    EXPECT_FALSE(isValidInstanceName("../etc/passwd"));
+    EXPECT_FALSE(isValidInstanceName("has space"));
+    EXPECT_FALSE(isValidInstanceName(std::string(65, 'a')));
+}

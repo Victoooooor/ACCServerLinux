@@ -1,0 +1,694 @@
+// SPDX-License-Identifier: MIT
+//
+// Implementation of InstanceService. See service.hpp for the contract.
+
+#include "api/instances/service.hpp"
+
+#include "db/connection.hpp"
+#include "db/repositories/instances_repo.hpp"
+#include "db/repositories/users_repo.hpp"
+#include "docker/client.hpp"
+#include "docker/errors.hpp"
+#include "docker/types.hpp"
+#include "instance/config_io.hpp"
+#include "lazytainer/config.hpp"
+#include "lazytainer/sidecar.hpp"
+
+#include <drogon/utils/coroutine.h>
+#include <openssl/rand.h>
+#include <trantor/utils/Logger.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdio>
+#include <filesystem>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
+
+namespace fs = std::filesystem;
+
+namespace acc::api::instances {
+
+// =========================================================================
+// Production adapters over the concrete Client / SidecarManager.
+//
+// They look pointless (one-line forwarders) but they exist for the same
+// reason every adapter does: they isolate the concrete dependency from
+// the consumer so tests can swap in a fake without recompiling the world.
+// =========================================================================
+
+namespace {
+
+class DockerClientAdapter final : public IDockerClient {
+public:
+    explicit DockerClientAdapter(acc::docker::Client& real) : real_{real} {}
+
+    drogon::Task<acc::docker::ContainerInspectResult> createContainer(
+        const acc::docker::ContainerCreateSpec& spec) override
+    {
+        co_return co_await real_.createContainer(spec);
+    }
+    drogon::Task<void> startContainer(std::string_view id) override
+    {
+        co_await real_.startContainer(id);
+    }
+    drogon::Task<void> stopContainer(std::string_view id,
+                                     std::chrono::seconds grace) override
+    {
+        co_await real_.stopContainer(id, grace);
+    }
+    drogon::Task<void> pauseContainer(std::string_view id) override
+    {
+        co_await real_.pauseContainer(id);
+    }
+    drogon::Task<void> unpauseContainer(std::string_view id) override
+    {
+        co_await real_.unpauseContainer(id);
+    }
+    drogon::Task<void> removeContainer(std::string_view id, bool force) override
+    {
+        co_await real_.removeContainer(id, force);
+    }
+    drogon::Task<acc::docker::ContainerInspectResult> inspectContainer(
+        std::string_view id) override
+    {
+        co_return co_await real_.inspectContainer(id);
+    }
+
+private:
+    acc::docker::Client& real_;
+};
+
+class SidecarManagerAdapter final : public ISidecarManager {
+public:
+    explicit SidecarManagerAdapter(acc::lazytainer::SidecarManager& real)
+        : real_{real} {}
+
+    drogon::Task<std::string> spawn(
+        const acc::lazytainer::SidecarConfig& cfg) override
+    {
+        co_return co_await real_.spawn(cfg);
+    }
+    drogon::Task<void> destroy(std::string_view sidecarId) override
+    {
+        co_await real_.destroy(sidecarId);
+    }
+    drogon::Task<std::string> recreate(
+        std::string_view oldSidecarId,
+        const acc::lazytainer::SidecarConfig& newCfg) override
+    {
+        co_return co_await real_.recreate(oldSidecarId, newCfg);
+    }
+
+private:
+    acc::lazytainer::SidecarManager& real_;
+};
+
+}  // namespace
+
+std::unique_ptr<IDockerClient> makeDockerClientAdapter(
+    acc::docker::Client& real)
+{
+    return std::make_unique<DockerClientAdapter>(real);
+}
+
+std::unique_ptr<ISidecarManager> makeSidecarManagerAdapter(
+    acc::lazytainer::SidecarManager& real)
+{
+    return std::make_unique<SidecarManagerAdapter>(real);
+}
+
+// =========================================================================
+// Free helpers
+// =========================================================================
+
+std::string generateInstanceUuid()
+{
+    std::array<unsigned char, 16> bytes{};
+    if (RAND_bytes(bytes.data(), static_cast<int>(bytes.size())) != 1) {
+        throw std::runtime_error(
+            "acc::api::instances::generateInstanceUuid: RAND_bytes failed");
+    }
+    // RFC 4122 §4.4: version 4 (random) variant 1 (10xx).
+    bytes[6] = static_cast<unsigned char>((bytes[6] & 0x0F) | 0x40);
+    bytes[8] = static_cast<unsigned char>((bytes[8] & 0x3F) | 0x80);
+
+    static constexpr char kHex[] = "0123456789abcdef";
+    auto hex2 = [&](std::size_t off, std::size_t n, std::string& out) {
+        for (std::size_t i = 0; i < n; ++i) {
+            out.push_back(kHex[(bytes[off + i] >> 4) & 0x0F]);
+            out.push_back(kHex[bytes[off + i] & 0x0F]);
+        }
+    };
+    std::string out;
+    out.reserve(36);
+    hex2(0, 4, out);  out.push_back('-');
+    hex2(4, 2, out);  out.push_back('-');
+    hex2(6, 2, out);  out.push_back('-');
+    hex2(8, 2, out);  out.push_back('-');
+    hex2(10, 6, out);
+    return out;
+}
+
+bool isValidInstanceName(std::string_view name)
+{
+    if (name.empty() || name.size() > 64) return false;
+    for (char c : name) {
+        const bool ok = (c >= 'a' && c <= 'z') ||
+                        (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') ||
+                        c == '.' || c == '_' || c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+acc::docker::ContainerCreateSpec buildAccContainerSpec(
+    std::string_view      instanceId,
+    std::string_view      accImage,
+    std::uint16_t         udpPort,
+    std::uint16_t         tcpPort,
+    const fs::path&       configDir,
+    const fs::path&       accBinaryHostPath)
+{
+    acc::docker::ContainerCreateSpec spec;
+    spec.image = std::string{accImage};
+    // Container name lets `docker ps` and the SPA's UI both find the
+    // instance without going through the DB. Deterministic.
+    spec.name = std::string{"acc-instance-"} + std::string{instanceId};
+
+    // CRITICAL label: the sidecar discovers its target via this label
+    // (see lazytainer/sidecar.hpp). Missing it = lazytainer no-op.
+    spec.labels = {
+        {"lazytainer.group", std::string{instanceId}},
+        {"acc.controller.instance_id", std::string{instanceId}},
+    };
+
+    // Architecture-locked decision: host network (no NAT for UDP). Port
+    // bindings are unused under host mode but ExposedPorts lets `docker ps`
+    // surface the right values to a human operator.
+    spec.networkMode = "host";
+    spec.exposedPorts = {
+        {udpPort, "udp"},
+        {tcpPort, "tcp"},
+    };
+
+    // Mount the per-instance config dir RW into the standard accServer
+    // path. Wine prefix and binary volume are mounted by the controller
+    // image at deploy time (architecture.md "Volume layout"); we only
+    // wire what's per-instance.
+    spec.mounts.push_back(acc::docker::VolumeMount{
+        /*source=*/configDir.string(),
+        /*target=*/"/opt/server/cfg",
+        /*type=*/"bind",
+        /*readOnly=*/false,
+    });
+    if (!accBinaryHostPath.empty()) {
+        spec.mounts.push_back(acc::docker::VolumeMount{
+            /*source=*/accBinaryHostPath.string(),
+            /*target=*/"/opt/server/binary",
+            /*type=*/"bind",
+            /*readOnly=*/true,
+        });
+    }
+
+    spec.restartPolicy =
+        acc::docker::RestartPolicy{"unless-stopped", /*maximumRetryCount=*/0};
+
+    // Hardening. accServer.exe under Wine doesn't need NET_ADMIN; drop ALL
+    // and re-add nothing. no-new-privileges blocks setuid escalation paths.
+    spec.capDrop    = {"ALL"};
+    spec.securityOpt = {"no-new-privileges:true"};
+
+    return spec;
+}
+
+// =========================================================================
+// InstanceService — implementation
+// =========================================================================
+
+namespace {
+
+// Status string constants. Stored in the DB column as plain TEXT — kept
+// here as a single source so the state machine and SPA agree.
+constexpr std::string_view kStatusCreated = "created";
+constexpr std::string_view kStatusRunning = "running";
+constexpr std::string_view kStatusPaused  = "paused";
+constexpr std::string_view kStatusStopped = "stopped";
+
+// Compose the on-disk config dir for an instance.
+fs::path configDirFor(const fs::path& root, std::string_view instanceId)
+{
+    return root / std::string{instanceId};
+}
+
+// Resolve owner username for response shaping. Returns nullopt if user_id
+// is null or the user was deleted (foreign-key SET NULL clears the row).
+std::optional<std::string> lookupOwnerUsername(
+    acc::db::Connection& conn, const std::optional<std::int64_t>& userId)
+{
+    if (!userId.has_value()) return std::nullopt;
+    auto u = acc::db::findUserById(conn, *userId);
+    if (!u.has_value()) return std::nullopt;
+    return u->username;
+}
+
+InstanceSummary rowToSummary(const acc::db::InstanceRow& r,
+                             std::optional<std::string>  ownerUsername)
+{
+    InstanceSummary s;
+    s.id        = r.id;
+    s.name      = r.name;
+    s.status    = r.status;
+    s.udpPort   = static_cast<std::uint16_t>(r.udpPort);
+    s.tcpPort   = static_cast<std::uint16_t>(r.tcpPort);
+    s.createdAt = r.createdAt;
+    s.ownerUsername = std::move(ownerUsername);
+    return s;
+}
+
+}  // namespace
+
+InstanceService::InstanceService(ServiceDeps deps)
+    : deps_{std::move(deps)}
+{
+    if (!deps_.now) {
+        deps_.now = []() -> std::int64_t {
+            const auto t = std::chrono::system_clock::now().time_since_epoch();
+            return std::chrono::duration_cast<std::chrono::seconds>(t).count();
+        };
+    }
+}
+
+drogon::Task<InstanceDetail> InstanceService::create(
+    const CreateInstanceRequest& req,
+    std::optional<std::int64_t>  ownerUserId)
+{
+    // ---- Input validation ----
+    if (!isValidInstanceName(req.name)) {
+        throw InstanceConflictError(
+            "invalid instance name (1-64 chars, [A-Za-z0-9._-])");
+    }
+    if (req.config.settings.serverName.empty()) {
+        // accServer refuses to start without one; surface here so the
+        // operator gets a 400 instead of a cryptic Wine log later.
+        throw InstanceConflictError("config.settings.serverName is required");
+    }
+
+    auto conn = deps_.connectionFactory();
+    if (!conn) {
+        throw std::runtime_error("db connection unavailable");
+    }
+
+    // ---- Name uniqueness (cheap pre-check) ----
+    if (acc::db::findInstanceByName(*conn, req.name).has_value()) {
+        throw InstanceConflictError("name already in use: " + req.name);
+    }
+
+    // ---- Port allocation ----
+    auto ports = acc::db::allocateNextPortPair(*conn, deps_.basePort,
+                                                deps_.maxPortSlots);
+    if (!ports.has_value()) {
+        throw InstancePortExhaustion();
+    }
+    const auto udpPort = static_cast<std::uint16_t>(ports->first);
+    const auto tcpPort = static_cast<std::uint16_t>(ports->second);
+
+    // Generate id + config dir path up front so rollback knows what to
+    // tear down at every step.
+    const std::string id = generateInstanceUuid();
+    const fs::path    cfgDir = configDirFor(deps_.configRoot, id);
+
+    // Merge requested port pair into the config so the on-disk
+    // configuration.json matches what the container actually binds.
+    acc::instance::InstanceConfig cfg = req.config;
+    cfg.configuration.udpPort = static_cast<int32_t>(udpPort);
+    cfg.configuration.tcpPort = static_cast<int32_t>(tcpPort);
+
+    // Rollback bookkeeping. We can't `co_await` inside a catch handler
+    // (C++ coroutines forbid it), so the create() flow is rewritten as a
+    // linear sequence of try/catch blocks where each step records what it
+    // achieved on success; the final "tail" rollback is executed *outside*
+    // any catch block by branching on these flags.
+    bool wroteConfig = false;
+    std::string containerId;
+    std::string sidecarId;
+    std::exception_ptr failure;
+
+    // ---- 1. Write config to disk ----
+    try {
+        acc::instance::writeInstanceConfig(cfgDir, cfg);
+        wroteConfig = true;
+    } catch (...) {
+        failure = std::current_exception();
+    }
+
+    // ---- 2. Create Docker container (NOT started) ----
+    if (!failure) {
+        try {
+            const auto spec = buildAccContainerSpec(
+                id, deps_.accImage, udpPort, tcpPort, cfgDir,
+                deps_.accBinaryHostPath);
+            auto inspect = co_await deps_.docker->createContainer(spec);
+            containerId = inspect.id;
+            if (containerId.empty()) {
+                throw std::runtime_error(
+                    "docker createContainer returned empty id");
+            }
+        } catch (...) {
+            failure = std::current_exception();
+        }
+    }
+
+    // ---- 3. Spawn sidecar ----
+    if (!failure) {
+        try {
+            acc::lazytainer::SidecarConfig scfg;
+            scfg.instanceId        = id;
+            scfg.udpPort           = udpPort;
+            scfg.tcpPort           = tcpPort;
+            scfg.targetContainerId = containerId;
+            if (req.idleTimeoutSeconds.has_value()) {
+                scfg.inactiveTimeout =
+                    std::chrono::seconds{*req.idleTimeoutSeconds};
+            }
+            sidecarId = co_await deps_.sidecar->spawn(scfg);
+        } catch (...) {
+            failure = std::current_exception();
+        }
+    }
+
+    // ---- 4. Insert DB row ----
+    if (!failure) {
+        try {
+            acc::db::InstanceRow row;
+            row.id                 = id;
+            row.name               = req.name;
+            row.containerId        = containerId;
+            row.sidecarContainerId = sidecarId;
+            row.udpPort            = udpPort;
+            row.tcpPort            = tcpPort;
+            row.status             = std::string{kStatusCreated};
+            row.createdAt          = deps_.now();
+            row.updatedAt          = row.createdAt;
+            row.configDir          = cfgDir.string();
+            row.ownerUserId        = ownerUserId;
+            acc::db::insertInstance(*conn, row);
+
+            InstanceDetail detail;
+            detail.summary = rowToSummary(
+                row, lookupOwnerUsername(*conn, ownerUserId));
+            detail.config             = cfg;
+            detail.containerId        = containerId;
+            detail.sidecarContainerId = sidecarId;
+            co_return detail;
+        } catch (...) {
+            failure = std::current_exception();
+        }
+    }
+
+    // ---- Tail: rollback any partial state in reverse order ----
+    // We are NOT in a catch handler at this point — we deliberately
+    // pulled the failure pointer out so the co_await chain below is
+    // valid C++20.
+    if (!sidecarId.empty()) {
+        try {
+            co_await deps_.sidecar->destroy(sidecarId);
+        } catch (const std::exception& ex) {
+            LOG_WARN << "rollback: sidecar destroy failed: " << ex.what();
+        }
+    }
+    if (!containerId.empty()) {
+        try {
+            co_await deps_.docker->removeContainer(containerId,
+                                                    /*force=*/true);
+        } catch (const std::exception& ex) {
+            LOG_WARN << "rollback: container remove failed: " << ex.what();
+        }
+    }
+    if (wroteConfig) {
+        std::error_code ec;
+        fs::remove_all(cfgDir, ec);
+        if (ec) {
+            LOG_WARN << "rollback: remove_all(" << cfgDir.string()
+                     << ") failed: " << ec.message();
+        }
+    }
+    std::rethrow_exception(failure);
+}
+
+drogon::Task<void> InstanceService::start(std::string_view id)
+{
+    auto conn = deps_.connectionFactory();
+    if (!conn) throw std::runtime_error("db connection unavailable");
+    auto row = acc::db::findInstanceById(*conn, id);
+    if (!row.has_value()) throw InstanceNotFound(std::string{id});
+
+    if (row->status == kStatusRunning) {
+        throw InstanceConflictError("instance already running");
+    }
+    if (row->status == kStatusPaused) {
+        // Caller should use /wake — surfacing the right verb in the error
+        // saves an SPA round-trip.
+        throw InstanceConflictError("instance is paused; use /wake instead");
+    }
+    if (!row->containerId.has_value()) {
+        throw std::runtime_error("instance has no container id");
+    }
+
+    co_await deps_.docker->startContainer(*row->containerId);
+
+    row->status    = std::string{kStatusRunning};
+    row->updatedAt = deps_.now();
+    acc::db::updateInstance(*conn, *row);
+    co_return;
+}
+
+drogon::Task<void> InstanceService::pause(std::string_view id)
+{
+    auto conn = deps_.connectionFactory();
+    if (!conn) throw std::runtime_error("db connection unavailable");
+    auto row = acc::db::findInstanceById(*conn, id);
+    if (!row.has_value()) throw InstanceNotFound(std::string{id});
+
+    if (row->status == kStatusPaused) {
+        throw InstanceConflictError("instance is already paused");
+    }
+    if (row->status != kStatusRunning) {
+        throw InstanceConflictError(
+            "can only pause a running instance (current: " + row->status + ")");
+    }
+    if (!row->containerId.has_value()) {
+        throw std::runtime_error("instance has no container id");
+    }
+
+    co_await deps_.docker->pauseContainer(*row->containerId);
+
+    row->status    = std::string{kStatusPaused};
+    row->updatedAt = deps_.now();
+    acc::db::updateInstance(*conn, *row);
+    co_return;
+}
+
+drogon::Task<void> InstanceService::wake(std::string_view id)
+{
+    auto conn = deps_.connectionFactory();
+    if (!conn) throw std::runtime_error("db connection unavailable");
+    auto row = acc::db::findInstanceById(*conn, id);
+    if (!row.has_value()) throw InstanceNotFound(std::string{id});
+
+    if (row->status != kStatusPaused) {
+        throw InstanceConflictError(
+            "can only wake a paused instance (current: " + row->status + ")");
+    }
+    if (!row->containerId.has_value()) {
+        throw std::runtime_error("instance has no container id");
+    }
+
+    co_await deps_.docker->unpauseContainer(*row->containerId);
+
+    row->status    = std::string{kStatusRunning};
+    row->updatedAt = deps_.now();
+    acc::db::updateInstance(*conn, *row);
+    co_return;
+}
+
+drogon::Task<void> InstanceService::stop(std::string_view id)
+{
+    auto conn = deps_.connectionFactory();
+    if (!conn) throw std::runtime_error("db connection unavailable");
+    auto row = acc::db::findInstanceById(*conn, id);
+    if (!row.has_value()) throw InstanceNotFound(std::string{id});
+
+    if (row->status == kStatusStopped || row->status == kStatusCreated) {
+        // Idempotency: a stop on an already-stopped instance is a no-op.
+        // We don't even update updated_at — the user-visible state is
+        // unchanged.
+        co_return;
+    }
+    if (!row->containerId.has_value()) {
+        throw std::runtime_error("instance has no container id");
+    }
+
+    // architecture.md: 30s SIGTERM grace, then SIGKILL. The Docker daemon
+    // applies the SIGKILL itself once `t` elapses.
+    try {
+        co_await deps_.docker->stopContainer(*row->containerId,
+                                              std::chrono::seconds{30});
+    } catch (const acc::docker::DockerNotFound&) {
+        // Container vanished between status check and stop — treat as done.
+    }
+
+    row->status    = std::string{kStatusStopped};
+    row->updatedAt = deps_.now();
+    acc::db::updateInstance(*conn, *row);
+    co_return;
+}
+
+drogon::Task<bool> InstanceService::remove(std::string_view id)
+{
+    auto conn = deps_.connectionFactory();
+    if (!conn) throw std::runtime_error("db connection unavailable");
+    auto row = acc::db::findInstanceById(*conn, id);
+    if (!row.has_value()) {
+        // Idempotent delete — handler maps the false return to 204.
+        co_return false;
+    }
+
+    // Ensure the container is stopped before we remove it. We don't reuse
+    // stop() because the state-machine guard there throws on
+    // already-stopped/created — here we want to swallow that case.
+    if (row->containerId.has_value() &&
+        (row->status == kStatusRunning || row->status == kStatusPaused)) {
+        try {
+            co_await deps_.docker->stopContainer(*row->containerId,
+                                                  std::chrono::seconds{30});
+        } catch (const acc::docker::DockerNotFound&) {
+            // Already gone — fine.
+        } catch (const std::exception& ex) {
+            // Force-remove next; log so an operator can see the cause.
+            LOG_WARN << "remove: stopContainer failed: " << ex.what();
+        }
+    }
+
+    // Remove sidecar first — it's the one that might still hold a refcount
+    // on the ACC container's network namespace. destroy() is idempotent.
+    if (row->sidecarContainerId.has_value()) {
+        try {
+            co_await deps_.sidecar->destroy(*row->sidecarContainerId);
+        } catch (const std::exception& ex) {
+            LOG_WARN << "remove: sidecar destroy failed: " << ex.what();
+        }
+    }
+
+    if (row->containerId.has_value()) {
+        try {
+            co_await deps_.docker->removeContainer(*row->containerId,
+                                                    /*force=*/true);
+        } catch (const acc::docker::DockerNotFound&) {
+            // Already gone — fine.
+        } catch (const std::exception& ex) {
+            LOG_WARN << "remove: removeContainer failed: " << ex.what();
+        }
+    }
+
+    // Delete on-disk config dir + DB row. We don't try to be transactional
+    // across DB + FS — the audit log will record the delete, and an FS
+    // leftover is recoverable by re-running the delete.
+    std::error_code ec;
+    fs::remove_all(row->configDir, ec);
+    if (ec) {
+        LOG_WARN << "remove: remove_all(" << row->configDir
+                 << ") failed: " << ec.message();
+    }
+    acc::db::deleteInstance(*conn, id);
+    co_return true;
+}
+
+std::vector<InstanceSummary> InstanceService::list()
+{
+    auto conn = deps_.connectionFactory();
+    if (!conn) throw std::runtime_error("db connection unavailable");
+    auto rows = acc::db::listInstances(*conn);
+    std::vector<InstanceSummary> out;
+    out.reserve(rows.size());
+    for (const auto& r : rows) {
+        out.push_back(rowToSummary(r, lookupOwnerUsername(*conn, r.ownerUserId)));
+    }
+    return out;
+}
+
+std::optional<InstanceDetail> InstanceService::get(std::string_view id)
+{
+    auto conn = deps_.connectionFactory();
+    if (!conn) throw std::runtime_error("db connection unavailable");
+    auto row = acc::db::findInstanceById(*conn, id);
+    if (!row.has_value()) return std::nullopt;
+
+    InstanceDetail d;
+    d.summary = rowToSummary(*row, lookupOwnerUsername(*conn, row->ownerUserId));
+    try {
+        d.config = acc::instance::readInstanceConfig(row->configDir);
+    } catch (const std::exception& ex) {
+        // Read failure (missing settings.json after a crash, malformed
+        // file, etc.) leaves the config empty in the detail rather than
+        // failing the whole GET — the SPA shows "config unreadable" and
+        // an operator can re-PUT a valid config.
+        LOG_WARN << "get: readInstanceConfig failed for " << row->configDir
+                 << ": " << ex.what();
+        d.config = acc::instance::InstanceConfig{};
+    }
+    d.containerId        = row->containerId;
+    d.sidecarContainerId = row->sidecarContainerId;
+    return d;
+}
+
+std::optional<acc::instance::InstanceConfig> InstanceService::getConfig(
+    std::string_view id)
+{
+    auto conn = deps_.connectionFactory();
+    if (!conn) throw std::runtime_error("db connection unavailable");
+    auto row = acc::db::findInstanceById(*conn, id);
+    if (!row.has_value()) return std::nullopt;
+    return acc::instance::readInstanceConfig(row->configDir);
+}
+
+drogon::Task<void> InstanceService::updateConfig(
+    std::string_view id,
+    const acc::instance::InstanceConfig& cfg)
+{
+    auto conn = deps_.connectionFactory();
+    if (!conn) throw std::runtime_error("db connection unavailable");
+    auto row = acc::db::findInstanceById(*conn, id);
+    if (!row.has_value()) throw InstanceNotFound(std::string{id});
+
+    // accServer reads config only on (re)start. Allowing edits on a
+    // running/created-but-uninitialised instance would create the false
+    // impression that the change took effect — so we hard-refuse anything
+    // other than "stopped" or "paused".
+    if (row->status != kStatusStopped && row->status != kStatusPaused) {
+        throw InstanceConflictError(
+            "config edits require status=stopped or status=paused (current: "
+            + row->status + ")");
+    }
+
+    // Preserve allocated port pair — the SPA passes back the entire config
+    // shape, and accidental port-pair drift here would break the port
+    // reservation table (DB unique index would also catch a duplicate at
+    // the next allocateNextPortPair, but the symptom is loud and remote).
+    acc::instance::InstanceConfig updated = cfg;
+    updated.configuration.udpPort = row->udpPort;
+    updated.configuration.tcpPort = row->tcpPort;
+
+    acc::instance::writeInstanceConfig(row->configDir, updated);
+
+    row->updatedAt = deps_.now();
+    acc::db::updateInstance(*conn, *row);
+    co_return;
+}
+
+}  // namespace acc::api::instances

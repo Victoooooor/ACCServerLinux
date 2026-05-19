@@ -161,6 +161,10 @@ ControllerConfig loadConfigFromEnv()
         c.hostNetInterface = trim(std::move(v));
     }
 
+    if (auto v = env("CONTROLLER_INTERNAL_URL"); !v.empty()) {
+        c.controllerInternalUrl = trim(std::move(v));
+    }
+
     // Cookie hardening defaults:
     //   1. Explicit override via CONTROLLER_SECURE_COOKIE wins.
     //   2. CONTROLLER_PUBLIC_BASE_URL=http://... → Secure=false (HTTP only;

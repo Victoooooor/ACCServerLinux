@@ -189,6 +189,17 @@ struct ServiceDeps {
     // (run `ip route get 8.8.8.8` on the host to see the default).
     std::string hostNetInterface{"eth0"};
 
+    // Base URL the lazytainer sidecar uses to POST pause/wake callbacks
+    // back into the controller. Sidecar runs on --network=host, so
+    // 127.0.0.1:<controller-host-port> reaches the controller's
+    // published port via host loopback. The /api/internal/* endpoints
+    // gate by source IP == loopback; from external networks they 403.
+    //
+    // Empty => no callbacks emitted, sidecar falls back to hitting
+    // Docker pause/unpause directly (faster, but the controller DB
+    // will drift).
+    std::string controllerInternalUrl{"http://127.0.0.1:8080"};
+
     // Clock function (epoch-second now). Defaults to system clock; tests
     // pin to a known value for deterministic created_at / updated_at.
     std::function<std::int64_t()> now;

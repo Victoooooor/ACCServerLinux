@@ -391,6 +391,16 @@ drogon::Task<InstanceDetail> InstanceService::create(
             scfg.tcpPort           = tcpPort;
             scfg.targetContainerId = containerId;
             scfg.netInterface      = deps_.hostNetInterface;
+            if (!deps_.controllerInternalUrl.empty()) {
+                // Loopback callback path — sidecar POSTs us instead of
+                // touching Docker directly. Keeps the DB authoritative.
+                scfg.pauseCallbackUrl =
+                    deps_.controllerInternalUrl
+                    + "/api/internal/instances/" + id + "/pause";
+                scfg.wakeCallbackUrl =
+                    deps_.controllerInternalUrl
+                    + "/api/internal/instances/" + id + "/wake";
+            }
             if (req.idleTimeoutSeconds.has_value()) {
                 scfg.inactiveTimeout =
                     std::chrono::seconds{*req.idleTimeoutSeconds};

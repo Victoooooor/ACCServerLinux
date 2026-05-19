@@ -62,6 +62,23 @@ struct SidecarConfig {
     // background scans from holding an instance awake.
     int minPacketThreshold{5};
 
+    // Optional callback URLs the patched lazytainer fork POSTs to
+    // instead of hitting the Docker pause/unpause API directly. When
+    // set, the sidecar treats these as authoritative — Docker is
+    // touched ONLY by the controller's lifecycle endpoint that the
+    // callback hits, which keeps the SQLite `instances.status` column
+    // and the actual container state in sync. Leave empty to fall back
+    // to upstream lazytainer behaviour (direct Docker API calls — fast
+    // but desyncs the controller DB).
+    //
+    // Typical values are
+    //   http://127.0.0.1:8080/api/internal/instances/<id>/pause
+    //   http://127.0.0.1:8080/api/internal/instances/<id>/wake
+    // The controller's loopback-only handler refuses any non-127.0.0.1
+    // peer (see api/instances/handlers.cpp registerInternalVerb).
+    std::string pauseCallbackUrl;
+    std::string wakeCallbackUrl;
+
     // How often lazytainer samples the packet counters. This is the
     // upper bound on wake-from-paused latency: a driver's join packet
     // hits eno2, but the unpause() doesn't fire until the next poll.

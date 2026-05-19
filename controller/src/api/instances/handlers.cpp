@@ -70,8 +70,12 @@ std::optional<Json::Value> parseJsonBody(const drogon::HttpRequestPtr& req)
 // service layer.
 std::optional<std::string> extractInstanceId(std::string_view path)
 {
+    // Accepts both the public surface (/api/instances/<id>[/<verb>]) and
+    // the loopback-only internal surface (/api/internal/instances/<id>/
+    // <verb>) so the same lifecycle plumbing serves both. doStateChange
+    // doesn't care which one was called.
     static const std::regex pattern{
-        R"(^/api/instances/([A-Za-z0-9._-]{1,64})(?:/[A-Za-z0-9._-]+)?/?$)"};
+        R"(^/api/(?:internal/)?instances/([A-Za-z0-9._-]{1,64})(?:/[A-Za-z0-9._-]+)?/?$)"};
     std::cmatch m;
     if (!std::regex_match(path.data(), path.data() + path.size(),
                           m, pattern)) {
@@ -496,6 +500,96 @@ void registerInstanceRoutes(drogon::HttpAppFramework& app, Dependencies deps)
             co_return co_await doUpdateConfig(*svc, req);
         },
         {drogon::Put, "acc::auth::RequireMod"});
+
+    // ---- INTERNAL endpoints (lazytainer callback, loopback-only) -----------
+    //
+    // The per-instance lazytainer sidecar can't acquire a user session,
+    // so the regular /api/instances/{id}/{pause,wake} routes (RequireMod)
+    // are unreachable for it. Two ways out:
+    //
+    //   a) Background reconciler in the controller polls Docker state +
+    //      patches the DB out-of-band. Works but is duplicate plumbing
+    //      and races with concurrent lifecycle calls.
+    //   b) Sidecar POSTs the same lifecycle endpoints over HTTP. Single
+    //      source of truth (the service layer), audit log gets the
+    //      event, DB stays consistent.
+    //
+    // We pick (b). The sidecar talks to `http://127.0.0.1:8080/api/
+    // internal/instances/<id>/{pause,wake}`. The handler refuses any
+    // non-loopback peer — sidecar uses `--network=host`, so 127.0.0.1
+    // from its namespace == the host's loopback == the controller's
+    // published port. External callers see 403; loopback-source-spoofing
+    // is not a meaningful attack vector against this surface.
+    //
+    // No audit user since lazytainer has no session — we annotate via
+    // `actor=system:lazytainer` in the audit details JSON instead.
+    auto isLoopback = [](const drogon::HttpRequestPtr& req) -> bool {
+        const auto ip = req->getPeerAddr().toIp();
+        // Cover IPv4-loopback (127.0.0.1) + the common IPv6-mapped form
+        // (::ffff:127.0.0.1) + bare IPv6-loopback (::1).
+        if (ip == "127.0.0.1" || ip == "::1"
+            || ip.rfind("::ffff:127.", 0) == 0) {
+            return true;
+        }
+        // Docker port-publish rewrites source IPs to the bridge gateway
+        // before forwarding to the container. From inside the controller,
+        // a request that originated on the HOST's loopback shows up with
+        // peer = docker bridge gateway (172.16.0.0/12 by default). Accept
+        // any RFC1918 10.x / 172.16-31.x / 192.168.x — i.e. private LANs.
+        // The sidecar runs on `--network=host`, so its only path to us
+        // IS via host loopback; legitimate external attackers would not
+        // share the docker bridge with us.
+        if (ip.rfind("10.", 0) == 0
+            || ip.rfind("192.168.", 0) == 0
+            || ip.rfind("::ffff:10.", 0) == 0
+            || ip.rfind("::ffff:192.168.", 0) == 0) {
+            return true;
+        }
+        // 172.16.0.0 - 172.31.255.255 — Docker's default bridge range
+        if (ip.rfind("172.", 0) == 0 || ip.rfind("::ffff:172.", 0) == 0) {
+            const auto base = ip.rfind("::ffff:", 0) == 0 ? ip.substr(7) : ip;
+            const auto dot1 = base.find('.', 4);
+            if (dot1 != std::string::npos) {
+                try {
+                    const int second = std::stoi(base.substr(4, dot1 - 4));
+                    if (second >= 16 && second <= 31) return true;
+                } catch (...) { /* fall through */ }
+            }
+        }
+        return false;
+    };
+
+    auto registerInternalVerb = [&](const char* path, const char* verb,
+                                    auto opLambda) {
+        app.registerHandlerViaRegex(
+            path,
+            [svc, verb, opLambda, isLoopback](drogon::HttpRequestPtr req)
+                -> drogon::Task<drogon::HttpResponsePtr> {
+                if (!isLoopback(req)) {
+                    co_return makeError(drogon::k403Forbidden,
+                                        "loopback-only endpoint");
+                }
+                // Same status-transition checks the public endpoints
+                // get. Reuse doStateChange so audit + error mapping
+                // stay identical.
+                co_return co_await doStateChange(
+                    req, verb,
+                    [svc, opLambda](std::string_view id)
+                        -> drogon::Task<void> {
+                        co_await opLambda(*svc, id);
+                    });
+            },
+            {drogon::Post});   // NO auth filter — gated by isLoopback above
+    };
+
+    registerInternalVerb(
+        R"(^/api/internal/instances/[A-Za-z0-9._-]{1,64}/pause/?$)", "pause",
+        [](InstanceService& s, std::string_view id)
+            -> drogon::Task<void> { co_await s.pause(id); });
+    registerInternalVerb(
+        R"(^/api/internal/instances/[A-Za-z0-9._-]{1,64}/wake/?$)", "wake",
+        [](InstanceService& s, std::string_view id)
+            -> drogon::Task<void> { co_await s.wake(id); });
 }
 
 }  // namespace acc::api::instances

@@ -189,7 +189,8 @@ int main(int /*argc*/, char* /*argv*/[])
     svcDeps.sidecar            = sidecarAdapter.get();
     svcDeps.configRoot         = cfg.accCfgRoot;
     svcDeps.accBinaryHostPath  = cfg.accBinaryPath;
-    svcDeps.hostNetInterface   = cfg.hostNetInterface;
+    svcDeps.hostNetInterface     = cfg.hostNetInterface;
+    svcDeps.controllerInternalUrl = cfg.controllerInternalUrl;
     acc::api::instances::InstanceService instanceService{std::move(svcDeps)};
 
     // ---- 5. Route registration ------------------------------------------

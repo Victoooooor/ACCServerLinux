@@ -125,6 +125,20 @@ acc::docker::ContainerCreateSpec SidecarManager::buildSpec(
         // imageRef comment + docs/known-issues.md.
         std::string{"LAZYTAINER_SELF_NAME="} + spec.name,
     };
+    // Callback URLs: when set, lazytainer-fork POSTs to these instead of
+    // hitting the Docker pause/unpause API. This keeps the controller's
+    // DB authoritative (the loopback /api/internal/* handler updates
+    // the row + then calls Docker). Empty -> fall back to upstream
+    // direct-Docker behaviour. See config.hpp::SidecarConfig for the
+    // wire-format and the loopback-only contract.
+    if (!cfg.pauseCallbackUrl.empty()) {
+        spec.env.emplace_back(
+            std::string{"LAZYTAINER_PAUSE_CALLBACK_URL="} + cfg.pauseCallbackUrl);
+    }
+    if (!cfg.wakeCallbackUrl.empty()) {
+        spec.env.emplace_back(
+            std::string{"LAZYTAINER_WAKE_CALLBACK_URL="} + cfg.wakeCallbackUrl);
+    }
 
     // ---- Labels ----
     // Lazytainer reads its OWN labels for per-group `lazytainer.group.

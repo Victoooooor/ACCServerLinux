@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"net/http"
+	"os"
 	"strconv"
 	"time"
 
@@ -81,8 +83,50 @@ func (lg LazyGroup) getContainers() []types.Container {
 	return containers
 }
 
+// callbackURL — small helper that POSTs to an external URL and treats
+// any 2xx as success. Used so an orchestrator can route pause/wake
+// through its OWN lifecycle endpoint (which keeps an external DB in
+// sync) instead of the Docker daemon directly. Returns nil on success,
+// an error on any failure including non-2xx status.
+//
+// Why: lazytainer's default behaviour hits containerPause / Unpause on
+// the Docker API. That bypasses any controller/orchestrator that
+// thinks IT owns the lifecycle. For ACCServerLinux specifically, the
+// controller persists every state transition into a SQLite row; if
+// lazytainer pauses out-of-band the row drifts and the UI lies. Set
+// LAZYTAINER_PAUSE_CALLBACK_URL / LAZYTAINER_WAKE_CALLBACK_URL on the
+// sidecar to redirect.
+func callbackURL(url string) error {
+	httpClient := &http.Client{Timeout: 10 * time.Second}
+	req, err := http.NewRequest("POST", url, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
 func (lg LazyGroup) stopContainers() {
 	debugLogger.Println("stopping container(s)")
+	// Callback path: orchestrator owns the lifecycle, we POST to it
+	// instead of mutating Docker. Skip the per-container loop because
+	// the orchestrator knows which container ID corresponds to this
+	// group on its own.
+	if url := os.Getenv("LAZYTAINER_PAUSE_CALLBACK_URL"); url != "" {
+		if err := callbackURL(url); err != nil {
+			fmt.Printf("ERROR: pause callback %s failed: %s\n", url, err)
+		} else {
+			infoLogger.Println("pause callback OK ", url)
+		}
+		return
+	}
 	for _, c := range lg.getContainers() {
 		if lg.sleepMethod == "stop" || lg.sleepMethod == "" {
 			if err := dockerClient.ContainerStop(context.Background(), c.ID, container.StopOptions{}); err != nil {
@@ -102,6 +146,14 @@ func (lg LazyGroup) stopContainers() {
 
 func (lg LazyGroup) startContainers() {
 	debugLogger.Println("starting container(s)")
+	if url := os.Getenv("LAZYTAINER_WAKE_CALLBACK_URL"); url != "" {
+		if err := callbackURL(url); err != nil {
+			fmt.Printf("ERROR: wake callback %s failed: %s\n", url, err)
+		} else {
+			infoLogger.Println("wake callback OK ", url)
+		}
+		return
+	}
 	for _, c := range lg.getContainers() {
 		if lg.sleepMethod == "stop" || lg.sleepMethod == "" {
 			if err := dockerClient.ContainerStart(context.Background(), c.ID, container.StartOptions{}); err != nil {

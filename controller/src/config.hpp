@@ -77,6 +77,15 @@ struct ControllerConfig {
     //   ip route get 8.8.8.8 | awk '/dev/ {print $5; exit}'
     std::string hostNetInterface{"eth0"};
 
+    // Base URL the lazytainer sidecar POSTs back into for the
+    // loopback pause/wake callback. Set via CONTROLLER_INTERNAL_URL.
+    // Default `http://127.0.0.1:8080` works whenever the controller
+    // is published on host port 8080 (compose's
+    // ${CONTROLLER_HTTP_PORT:-8080}:8080). Override only if you've
+    // remapped the host port or run multiple controllers behind a
+    // shared reverse proxy.
+    std::string controllerInternalUrl{"http://127.0.0.1:8080"};
+
     // ---- Cookie hardening ----------------------------------------------
     // If true, auth/endpoints sets the `Secure` attribute on the session
     // cookie. We default to false ONLY when the listener is bound to

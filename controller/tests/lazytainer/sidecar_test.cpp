@@ -332,7 +332,7 @@ TEST(SidecarBuildSpecTest, AllPerInstanceLabelsScopedByInstanceId)
 }
 
 // =========================================================================
-// Capabilities + network mode
+// Capabilities + network mode  (H4 security hardening)
 // =========================================================================
 
 TEST(SidecarBuildSpecTest, NetworkModeIsHost)
@@ -345,16 +345,75 @@ TEST(SidecarBuildSpecTest, NetworkModeIsHost)
     EXPECT_EQ(*spec.networkMode, "host");
 }
 
-TEST(SidecarBuildSpecTest, CapAddIncludesNetAdminAndNetRaw)
+// H4: capDrop must contain "ALL" to discard every default Linux capability.
+TEST(SidecarBuildSpecTest, CapDropAll)
 {
     auto client = makeUnusedClient();
     SidecarManager m{client, "img:test"};
 
     auto spec = m.buildSpec(makeBaseCfg());
-    EXPECT_NE(std::find(spec.capAdd.begin(), spec.capAdd.end(), "NET_ADMIN"),
-              spec.capAdd.end());
+    EXPECT_NE(std::find(spec.capDrop.begin(), spec.capDrop.end(), "ALL"),
+              spec.capDrop.end())
+        << "capDrop must contain ALL (H4: drop every default capability)";
+}
+
+// H4: only NET_RAW should be re-added; NET_ADMIN must NOT appear.
+// libpcap needs NET_RAW for BPF sockets; NET_ADMIN (interface reconfiguration,
+// routing-table writes, ARP injection) is not needed for read-only counting.
+TEST(SidecarBuildSpecTest, CapAddOnlyNetRaw)
+{
+    auto client = makeUnusedClient();
+    SidecarManager m{client, "img:test"};
+
+    auto spec = m.buildSpec(makeBaseCfg());
+
+    // NET_RAW must be present — required by libpcap.
     EXPECT_NE(std::find(spec.capAdd.begin(), spec.capAdd.end(), "NET_RAW"),
-              spec.capAdd.end());
+              spec.capAdd.end())
+        << "capAdd must include NET_RAW for libpcap packet counting";
+
+    // NET_ADMIN must NOT be present — unnecessary and grants dangerous host-net
+    // mutation capabilities (routing, ARP).
+    EXPECT_EQ(std::find(spec.capAdd.begin(), spec.capAdd.end(), "NET_ADMIN"),
+              spec.capAdd.end())
+        << "capAdd must NOT include NET_ADMIN (H4: read-only pcap does not need it)";
+
+    // Exactly one capability should be re-added.
+    EXPECT_EQ(spec.capAdd.size(), 1u)
+        << "capAdd should contain exactly NET_RAW and nothing else";
+}
+
+// H4: no-new-privileges blocks setuid escalation and seccomp profile changes.
+TEST(SidecarBuildSpecTest, SecurityOptNoNewPrivileges)
+{
+    auto client = makeUnusedClient();
+    SidecarManager m{client, "img:test"};
+
+    auto spec = m.buildSpec(makeBaseCfg());
+    EXPECT_NE(std::find(spec.securityOpt.begin(), spec.securityOpt.end(),
+                        std::string{"no-new-privileges:true"}),
+              spec.securityOpt.end())
+        << "securityOpt must contain no-new-privileges:true (H4)";
+}
+
+// H4: sidecar must not run as root; uid 65534 (nobody) keeps it separate from
+// the ACC game container's uid 1000, which is important for the C1 iptables
+// mitigation that blocks the game uid from the Docker socket-proxy.
+TEST(SidecarBuildSpecTest, UserIsNobodyNotRoot)
+{
+    auto client = makeUnusedClient();
+    SidecarManager m{client, "img:test"};
+
+    auto spec = m.buildSpec(makeBaseCfg());
+    ASSERT_TRUE(spec.user.has_value())
+        << "spec.user must be set (H4: sidecar must not run as root)";
+    // Must be non-root (not "0", "0:0", or empty which defaults to root).
+    EXPECT_NE(*spec.user, "0");
+    EXPECT_NE(*spec.user, "0:0");
+    EXPECT_NE(*spec.user, "");
+    // Positive assertion: explicitly the nobody uid/gid pair.
+    EXPECT_EQ(*spec.user, "65534:65534")
+        << "sidecar should run as nobody (65534:65534), distinct from game uid 1000";
 }
 
 // =========================================================================

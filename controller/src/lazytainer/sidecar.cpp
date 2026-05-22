@@ -182,12 +182,44 @@ acc::docker::ContainerCreateSpec SidecarManager::buildSpec(
 
     // ---- HostConfig ----
     // Lazytainer needs to read raw packet counters from the host's network
-    // namespace — host networking + NET_ADMIN/NET_RAW caps are the
-    // straightforward way to make that work. We deliberately do NOT drop
-    // ALL caps here, because the entrypoint shell of the upstream image
-    // expects a small handful of default caps to function.
+    // namespace — host networking is required for that. We harden the
+    // privilege surface as aggressively as the runtime requirement allows:
+    //
+    //   capDrop=ALL  — discard every default Linux capability (CHOWN,
+    //                  DAC_OVERRIDE, SETUID, KILL, NET_BIND_SERVICE, …).
+    //                  The image's entrypoint is a statically-linked Go
+    //                  binary; it does not need shell default caps.
+    //
+    //   capAdd=NET_RAW  — libpcap's BPF socket (SOCK_RAW) is the mechanism
+    //                     lazytainer uses to count inbound packets per port.
+    //                     NET_RAW is the minimum capability that enables
+    //                     raw-packet sockets. NET_ADMIN is NOT added back;
+    //                     it grants interface reconfiguration, routing table
+    //                     writes, and ARP manipulation — none of which the
+    //                     read-only packet counter needs. Dropping it means a
+    //                     compromised sidecar cannot manipulate host routing
+    //                     or inject ARP entries. (H4 finding in
+    //                     docs/audit-security-selfhosted.md.)
+    //
+    //   securityOpt no-new-privileges  — blocks setuid/setgid binaries and
+    //                     seccomp/AppArmor profile escalation. Prevents a
+    //                     compromised sidecar from gaining additional
+    //                     capabilities even if a setuid binary is somehow
+    //                     introduced into the image layer.
+    //
+    //   user 65534:65534  — "nobody": a well-known unprivileged uid/gid
+    //                     present on Alpine (the lazytainer base image).
+    //                     The Go binary is statically linked and does not
+    //                     need to write to the filesystem, so non-root is
+    //                     safe. Running as uid 65534 keeps it distinct from
+    //                     the ACC game container's uid 1000 (acc user),
+    //                     which is important for the C1 iptables mitigation
+    //                     that filters by uid-owner. (H4 + C1 in the audit.)
     spec.networkMode = "host";
-    spec.capAdd = {"NET_ADMIN", "NET_RAW"};
+    spec.capDrop     = {"ALL"};
+    spec.capAdd      = {"NET_RAW"};
+    spec.securityOpt = {"no-new-privileges:true"};
+    spec.user        = "65534:65534";
 
     // `unless-stopped` so a host reboot brings the sidecar back without
     // the controller having to track it across boots — the controller

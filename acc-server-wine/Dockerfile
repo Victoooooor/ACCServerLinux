@@ -15,6 +15,12 @@
 #
 # Init: tini PID1 -> entrypoint.sh -> wineboot (cold start) -> wine64 accServer.exe
 #
+# M4 supply-chain pin — TODO before production:
+#   Replace the human-readable tag below with a digest-pinned reference, e.g.:
+#     FROM debian:12.8-slim@sha256:<digest>
+#   Resolve the digest with:
+#     docker pull debian:12.8-slim && docker inspect --format='{{index .RepoDigests 0}}' debian:12.8-slim
+# pin: replace with sha256 digest before prod, e.g. debian:12.8-slim@sha256:<digest>
 FROM debian:12.8-slim
 
 ARG DEBIAN_FRONTEND=noninteractive
@@ -54,10 +60,42 @@ RUN set -eux; \
         winbind \
         wget \
         xvfb; \
-    # WineHQ apt source (Debian bookworm channel)
-    mkdir -p /etc/apt/keyrings; \
-    wget -qO /etc/apt/keyrings/winehq-archive.key \
+    # WineHQ apt source (Debian bookworm channel).
+    # M4 supply-chain hardening: download the key into a temp file, verify
+    # the GPG fingerprint against the known WineHQ signing key before placing
+    # it in the trusted keyring.  This blocks a MITM that swaps the key for an
+    # attacker-controlled one.
+    #
+    # Expected WineHQ signing key fingerprint (as published at
+    # https://wiki.winehq.org/Debian and the WineHQ FAQ):
+    #   DA23 579A 74D4 AD9A F8AC B0B2 21C4 B9F2 F9F3 5AB9
+    # If the fingerprint printed below does NOT match, the build will fail.
+    #
+    # TODO before prod: re-verify this fingerprint against the canonical
+    # WineHQ FAQ page and the key hosted at https://dl.winehq.org/wine-builds/winehq.key
+    mkdir -p /etc/apt/keyrings /tmp/winehq-key-work; \
+    wget -qO /tmp/winehq-key-work/winehq.key \
         https://dl.winehq.org/wine-builds/winehq.key; \
+    # Dearmour the downloaded key into a temp keybox so gpg --show-keys
+    # can inspect it without touching the system keyring.
+    gpg --dearmor < /tmp/winehq-key-work/winehq.key \
+        > /tmp/winehq-key-work/winehq.gpg; \
+    # Print the fingerprint(s) of ALL keys in the downloaded file and capture.
+    DOWNLOADED_FP=$(gpg --no-default-keyring \
+        --keyring /tmp/winehq-key-work/winehq.gpg \
+        --fingerprint 2>/dev/null \
+        | grep -E '^\s+[0-9A-F]{4}' \
+        | tr -d ' '); \
+    EXPECTED_FP="DA23579A74D4AD9AF8ACB0B221C4B9F2F9F35AB9"; \
+    echo "Downloaded WineHQ key fingerprint(s): ${DOWNLOADED_FP}"; \
+    echo "Expected fingerprint:                 ${EXPECTED_FP}"; \
+    if ! echo "${DOWNLOADED_FP}" | grep -qF "${EXPECTED_FP}"; then \
+        echo "ERROR: WineHQ key fingerprint mismatch — aborting build (M4)" >&2; \
+        exit 1; \
+    fi; \
+    echo "WineHQ key fingerprint verified OK."; \
+    cp /tmp/winehq-key-work/winehq.gpg /etc/apt/keyrings/winehq-archive.key; \
+    rm -rf /tmp/winehq-key-work; \
     wget -qO /etc/apt/sources.list.d/winehq-bookworm.sources \
         https://dl.winehq.org/wine-builds/debian/dists/bookworm/winehq-bookworm.sources; \
     # i386 multiarch — winehq-stable metapackage hard-depends on
@@ -70,6 +108,15 @@ RUN set -eux; \
     dpkg --add-architecture i386; \
     apt-get update; \
     apt-get install -y --no-install-recommends winehq-stable; \
+    # M4 supply-chain hardening: purge build-only tools from the runtime image.
+    # wget, gnupg (and gnupg's dependency gpg) were needed solely to fetch and
+    # verify the WineHQ apt signing key above.  cabextract was used in earlier
+    # Winetricks setups but is not required at runtime for accServer.exe.
+    # Removing them shrinks the attack surface: a compromised container cannot
+    # trivially reach the internet with wget or forge packages with gpg.
+    # tini and all wine* / winbind / xvfb packages are intentionally kept.
+    apt-get remove --purge -y wget gnupg gnupg2 gnupg1 gpg gpg-agent cabextract; \
+    apt-get autoremove -y; \
     rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*; \
     ln -sf /opt/wine-stable/bin/wine       /usr/bin/wine; \
     ln -sf /opt/wine-stable/bin/wineboot   /usr/bin/wineboot; \

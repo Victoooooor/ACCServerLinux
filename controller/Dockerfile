@@ -16,6 +16,11 @@
 ############################
 # Stage 1 — C++ build
 ############################
+# M4 supply-chain pin — TODO before production:
+#   Replace the human-readable tag with a digest-pinned reference, e.g.:
+#     FROM debian:12@sha256:<digest>
+#   Resolve with: docker pull debian:12 && docker inspect --format='{{index .RepoDigests 0}}' debian:12
+# pin: replace with sha256 digest before prod, e.g. debian:12@sha256:<digest>
 FROM debian:12 AS cpp-builder
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -59,6 +64,11 @@ RUN cmake -S . -B build -G Ninja \
 ############################
 # Stage 2 — SPA build
 ############################
+# M4 supply-chain pin — TODO before production:
+#   Replace the human-readable tag with a digest-pinned reference, e.g.:
+#     FROM node:20-alpine@sha256:<digest>
+#   Resolve with: docker pull node:20-alpine && docker inspect --format='{{index .RepoDigests 0}}' node:20-alpine
+# pin: replace with sha256 digest before prod, e.g. node:20-alpine@sha256:<digest>
 FROM node:20-alpine AS web-builder
 
 WORKDIR /web
@@ -74,6 +84,11 @@ RUN npm run build
 ############################
 # Stage 3 — runtime
 ############################
+# M4 supply-chain pin — TODO before production:
+#   Replace the human-readable tag with a digest-pinned reference, e.g.:
+#     FROM debian:12-slim@sha256:<digest>
+#   Resolve with: docker pull debian:12-slim && docker inspect --format='{{index .RepoDigests 0}}' debian:12-slim
+# pin: replace with sha256 digest before prod, e.g. debian:12-slim@sha256:<digest>
 FROM debian:12-slim AS runtime
 
 ENV DEBIAN_FRONTEND=noninteractive

@@ -34,6 +34,15 @@
 
 namespace acc::lazytainer {
 
+// Resource limits applied to each sidecar container. Defaults match the
+// CONTROLLER_SIDECAR_* environment variables documented in config.hpp.
+// Zero means "daemon default" (unlimited) for each field.
+struct SidecarResourceLimits {
+    int64_t memoryBytes{64LL * 1024 * 1024};  // 64 MiB
+    int64_t nanoCpus{100'000'000LL};           // 0.1 CPU
+    int64_t pidsLimit{64LL};
+};
+
 class SidecarManager {
 public:
     // Default image ref points at acc-lazytainer:latest — our local fork
@@ -46,8 +55,9 @@ public:
     //
     // Build from this repo: `cd lazytainer-fork && docker build -t acc-lazytainer:latest .`
     explicit SidecarManager(
-        acc::docker::Client& docker,
-        std::string          imageRef = "acc-lazytainer:latest");
+        acc::docker::Client&       docker,
+        std::string                imageRef = "acc-lazytainer:latest",
+        SidecarResourceLimits      limits   = {});
 
     // Non-copyable, non-movable: the manager holds a Client& reference,
     // so moving it would invalidate the bound docker_ in callers.
@@ -91,8 +101,9 @@ public:
         const SidecarConfig& cfg) const;
 
 private:
-    acc::docker::Client& docker_;
-    std::string          imageRef_;
+    acc::docker::Client&  docker_;
+    std::string           imageRef_;
+    SidecarResourceLimits limits_;
 };
 
 }  // namespace acc::lazytainer

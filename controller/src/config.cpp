@@ -85,6 +85,19 @@ bool parseInt(std::string_view s, int& out)
     }
 }
 
+bool parseInt64(std::string_view s, int64_t& out)
+{
+    try {
+        size_t end = 0;
+        const long long v = std::stoll(std::string{s}, &end);
+        if (end != s.size()) return false;
+        out = static_cast<int64_t>(v);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 }  // namespace
 
 ControllerConfig loadConfigFromEnv()
@@ -163,6 +176,50 @@ ControllerConfig loadConfigFromEnv()
 
     if (auto v = env("CONTROLLER_INTERNAL_URL"); !v.empty()) {
         c.controllerInternalUrl = trim(std::move(v));
+    }
+
+    // ---- Instance cap ---------------------------------------------------
+    if (auto v = env("CONTROLLER_MAX_INSTANCES"); !v.empty()) {
+        int parsed = 0;
+        if (parseInt(trim(v), parsed) && parsed >= 1 && parsed <= 1000) {
+            c.maxInstances = parsed;
+        } else {
+            c.warnings.emplace_back(
+                "CONTROLLER_MAX_INSTANCES invalid (\"" + v +
+                "\"); using default " + std::to_string(c.maxInstances));
+        }
+    }
+
+    // ---- Sidecar resource limits ----------------------------------------
+    if (auto v = env("CONTROLLER_SIDECAR_MEMORY_BYTES"); !v.empty()) {
+        int64_t parsed = 0;
+        if (parseInt64(trim(v), parsed) && parsed >= 0) {
+            c.sidecarMemoryBytes = parsed;
+        } else {
+            c.warnings.emplace_back(
+                "CONTROLLER_SIDECAR_MEMORY_BYTES invalid (\"" + v +
+                "\"); using default " + std::to_string(c.sidecarMemoryBytes));
+        }
+    }
+    if (auto v = env("CONTROLLER_SIDECAR_NANO_CPUS"); !v.empty()) {
+        int64_t parsed = 0;
+        if (parseInt64(trim(v), parsed) && parsed >= 0) {
+            c.sidecarNanoCpus = parsed;
+        } else {
+            c.warnings.emplace_back(
+                "CONTROLLER_SIDECAR_NANO_CPUS invalid (\"" + v +
+                "\"); using default " + std::to_string(c.sidecarNanoCpus));
+        }
+    }
+    if (auto v = env("CONTROLLER_SIDECAR_PIDS_LIMIT"); !v.empty()) {
+        int64_t parsed = 0;
+        if (parseInt64(trim(v), parsed) && parsed >= 0) {
+            c.sidecarPidsLimit = parsed;
+        } else {
+            c.warnings.emplace_back(
+                "CONTROLLER_SIDECAR_PIDS_LIMIT invalid (\"" + v +
+                "\"); using default " + std::to_string(c.sidecarPidsLimit));
+        }
     }
 
     // Cookie hardening defaults:

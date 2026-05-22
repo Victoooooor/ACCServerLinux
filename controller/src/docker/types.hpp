@@ -133,6 +133,15 @@ struct ContainerCreateSpec {
     // 0/unset == default (1024).
     std::optional<int64_t>                      cpuShares;
 
+    // Hard CPU limit expressed in nanoseconds per second (Docker HostConfig
+    // "NanoCpus"). 100'000'000 == 0.1 CPU, 1'000'000'000 == 1.0 CPU.
+    // 0/unset == unlimited.
+    std::optional<int64_t>                      nanoCpus;
+
+    // Maximum number of PIDs the container may create. Docker HostConfig
+    // "PidsLimit". 0/unset == daemon default (unlimited on most hosts).
+    std::optional<int64_t>                      pidsLimit;
+
     // Capabilities to drop (e.g. {"ALL"}). Layered with capAdd.
     std::vector<std::string>                    capDrop;
     std::vector<std::string>                    capAdd;

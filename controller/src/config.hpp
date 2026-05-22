@@ -86,6 +86,30 @@ struct ControllerConfig {
     // shared reverse proxy.
     std::string controllerInternalUrl{"http://127.0.0.1:8080"};
 
+    // ---- Instance cap --------------------------------------------------
+    // CONTROLLER_MAX_INSTANCES — maximum number of ACC instances that may
+    // exist simultaneously. create() rejects with 409 once this limit is
+    // reached. Default 10 keeps aggregate host load bounded even without
+    // per-instance resource limits.
+    int maxInstances{10};
+
+    // ---- Sidecar resource limits ----------------------------------------
+    // Applied to each lazytainer sidecar container so a misbehaving sidecar
+    // (or a compromise of one) cannot exhaust host resources.
+
+    // CONTROLLER_SIDECAR_MEMORY_BYTES — HostConfig.Memory for the sidecar.
+    // Default 64 MiB (67108864). 0 means "daemon default" (unlimited).
+    int64_t sidecarMemoryBytes{64LL * 1024 * 1024};
+
+    // CONTROLLER_SIDECAR_NANO_CPUS — HostConfig.NanoCpus for the sidecar.
+    // Default 0.1 CPU expressed in nanoseconds (100_000_000).
+    // 0 means "daemon default" (unlimited).
+    int64_t sidecarNanoCpus{100'000'000LL};
+
+    // CONTROLLER_SIDECAR_PIDS_LIMIT — HostConfig.PidsLimit for the sidecar.
+    // Default 64. 0 means "daemon default" (unlimited).
+    int64_t sidecarPidsLimit{64LL};
+
     // ---- Cookie hardening ----------------------------------------------
     // If true, auth/endpoints sets the `Secure` attribute on the session
     // cookie. We default to false ONLY when the listener is bound to

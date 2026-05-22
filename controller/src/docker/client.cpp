@@ -175,6 +175,8 @@ Json::Value toJson(const ContainerCreateSpec& s)
     if (s.restartPolicy) host["RestartPolicy"] = toJson(*s.restartPolicy);
     if (s.memoryBytes)   host["Memory"]       = static_cast<Json::Int64>(*s.memoryBytes);
     if (s.cpuShares)     host["CpuShares"]    = static_cast<Json::Int64>(*s.cpuShares);
+    if (s.nanoCpus)      host["NanoCpus"]     = static_cast<Json::Int64>(*s.nanoCpus);
+    if (s.pidsLimit)     host["PidsLimit"]    = static_cast<Json::Int64>(*s.pidsLimit);
     if (s.autoRemove)    host["AutoRemove"]   = *s.autoRemove;
 
     if (!s.capDrop.empty()) {

@@ -58,8 +58,9 @@ std::string portsLabel(std::uint16_t udp, std::uint16_t tcp)
 
 }  // namespace
 
-SidecarManager::SidecarManager(acc::docker::Client& docker, std::string imageRef)
-    : docker_(docker), imageRef_(std::move(imageRef))
+SidecarManager::SidecarManager(acc::docker::Client& docker, std::string imageRef,
+                               SidecarResourceLimits limits)
+    : docker_(docker), imageRef_(std::move(imageRef)), limits_(limits)
 {
 }
 
@@ -188,6 +189,20 @@ acc::docker::ContainerCreateSpec SidecarManager::buildSpec(
     // reconciles on startup, but this avoids a wake-the-server gap.
     spec.restartPolicy =
         acc::docker::RestartPolicy{"unless-stopped", /*maximumRetryCount=*/0};
+
+    // Resource limits — bound sidecar memory, CPU, and PIDs so a
+    // misbehaving or compromised sidecar cannot OOM / fork-bomb the host.
+    // Defaults: 64 MiB RAM, 0.1 CPU (100_000_000 ns/s), 64 PIDs.
+    // Override via CONTROLLER_SIDECAR_* env vars. Zero disables the limit.
+    if (limits_.memoryBytes > 0) {
+        spec.memoryBytes = limits_.memoryBytes;
+    }
+    if (limits_.nanoCpus > 0) {
+        spec.nanoCpus = limits_.nanoCpus;
+    }
+    if (limits_.pidsLimit > 0) {
+        spec.pidsLimit = limits_.pidsLimit;
+    }
 
     return spec;
 }

@@ -223,6 +223,17 @@ ControllerConfig loadConfigFromEnv()
         c.containerLogMaxFiles = trim(std::move(v));
     }
 
+    // M5: instance read-only rootfs (gated, default false — see config.hpp).
+    if (auto v = env("CONTROLLER_INSTANCE_READONLY_ROOTFS"); !v.empty()) {
+        std::string lower = v;
+        std::transform(lower.begin(), lower.end(), lower.begin(),
+                       [](unsigned char ch) {
+                           return static_cast<char>(std::tolower(ch));
+                       });
+        c.instanceReadonlyRootfs =
+            (lower == "1" || lower == "true" || lower == "yes" || lower == "on");
+    }
+
     // Cookie hardening defaults:
     //   1. Explicit override via CONTROLLER_SECURE_COOKIE wins.
     //   2. CONTROLLER_PUBLIC_BASE_URL=http://... → Secure=false (HTTP only;

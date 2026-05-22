@@ -213,7 +213,8 @@ acc::docker::ContainerCreateSpec buildAccContainerSpec(
     std::int64_t          nanoCpus,
     std::int64_t          pidsLimit,
     std::string_view      logMaxSize,
-    std::string_view      logMaxFiles)
+    std::string_view      logMaxFiles,
+    bool                  readonlyRootfs)
 {
     acc::docker::ContainerCreateSpec spec;
     spec.image = std::string{accImage};
@@ -281,6 +282,31 @@ acc::docker::ContainerCreateSpec buildAccContainerSpec(
         if (!logMaxSize.empty())  lc.opts.emplace_back("max-size",  std::string{logMaxSize});
         if (!logMaxFiles.empty()) lc.opts.emplace_back("max-file",  std::string{logMaxFiles});
         spec.logConfig = std::move(lc);
+    }
+
+    // M5 hardening — gated by readonlyRootfs (default false).
+    //
+    // Wine needs to write to several locations at runtime:
+    //   /tmp            — scratch for Wine + the Go runtime
+    //   /root/.wine     — Wine prefix (registry, fake Windows FS)
+    //   /opt/server/log — accServer.exe writes logs here
+    //
+    // The config dir (/opt/server/cfg) is already a bind mount (above)
+    // so it is writable regardless of the rootfs flag.
+    //
+    // IMPORTANT: this MUST be validated at runtime before enabling in
+    // production. Wine's behaviour under a read-only rootfs depends on
+    // the exact image layering; some distributions write to paths we
+    // haven't enumerated here. Enable via CONTROLLER_INSTANCE_READONLY_ROOTFS=true
+    // and smoke-test the full lifecycle (create → start → logs → stop →
+    // remove) before shipping.
+    if (readonlyRootfs) {
+        spec.readonlyRootfs = true;
+        spec.tmpfs = {
+            {"/tmp",            "size=256m,mode=1777"},
+            {"/root/.wine",     "size=512m,mode=0700"},
+            {"/opt/server/log", "size=64m,mode=0755"},
+        };
     }
 
     return spec;
@@ -423,7 +449,8 @@ drogon::Task<InstanceDetail> InstanceService::create(
                 deps_.instanceNanoCpus,
                 deps_.instancePidsLimit,
                 deps_.containerLogMaxSize,
-                deps_.containerLogMaxFiles);
+                deps_.containerLogMaxFiles,
+                deps_.instanceReadonlyRootfs);
             auto inspect = co_await deps_.docker->createContainer(spec);
             containerId = inspect.id;
             if (containerId.empty()) {

@@ -221,6 +221,11 @@ struct ServiceDeps {
     // Clock function (epoch-second now). Defaults to system clock; tests
     // pin to a known value for deterministic created_at / updated_at.
     std::function<std::int64_t()> now;
+
+    // M5 hardening: when true, ACC instance containers are started with
+    // ReadonlyRootfs + tmpfs for Wine-writable paths. Defaults to false until
+    // validated in the Wine image. See config.hpp for the full rationale.
+    bool instanceReadonlyRootfs{false};
 };
 
 // ---------------------------------------------------------------------------
@@ -299,6 +304,10 @@ private:
 // Build the ContainerCreateSpec for a fresh ACC instance container. Kept
 // out of the InstanceService class so tests can assert the spec shape
 // without a full service ctor.
+//
+// `readonlyRootfs` gates M5 hardening: when true, ReadonlyRootfs=true is set
+// on HostConfig and explicit tmpfs entries are added for paths Wine must write
+// at runtime. Defaults to false; only enable after runtime validation.
 [[nodiscard]] acc::docker::ContainerCreateSpec buildAccContainerSpec(
     std::string_view              instanceId,
     std::string_view              accImage,
@@ -310,7 +319,8 @@ private:
     std::int64_t                  nanoCpus     = 2'000'000'000LL,
     std::int64_t                  pidsLimit    = 512,
     std::string_view              logMaxSize  = "10m",
-    std::string_view              logMaxFiles = "3");
+    std::string_view              logMaxFiles = "3",
+    bool                          readonlyRootfs = false);
 
 // Generate a fresh 128-bit UUID (version 4) as a lowercase hex string with
 // dashes (8-4-4-4-12). Uses OpenSSL RAND_bytes for entropy.

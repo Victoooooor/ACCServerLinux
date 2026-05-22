@@ -208,6 +208,14 @@ Json::Value toJson(const ContainerCreateSpec& s)
         host["SecurityOpt"] = std::move(so);
     }
 
+    if (s.readonlyRootfs) host["ReadonlyRootfs"] = *s.readonlyRootfs;
+
+    if (!s.tmpfs.empty()) {
+        Json::Value tmpfs(Json::objectValue);
+        for (const auto& [path, opts] : s.tmpfs) tmpfs[path] = opts;
+        host["Tmpfs"] = std::move(tmpfs);
+    }
+
     if (!host.empty()) j["HostConfig"] = std::move(host);
 
     return j;

@@ -200,6 +200,7 @@ int main(int /*argc*/, char* /*argv*/[])
     svcDeps.instancePidsLimit     = cfg.instancePidsLimit;
     svcDeps.containerLogMaxSize   = cfg.containerLogMaxSize;
     svcDeps.containerLogMaxFiles  = cfg.containerLogMaxFiles;
+    svcDeps.instanceReadonlyRootfs = cfg.instanceReadonlyRootfs;
     acc::api::instances::InstanceService instanceService{std::move(svcDeps)};
 
     // ---- 5. Route registration ------------------------------------------

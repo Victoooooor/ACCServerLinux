@@ -447,3 +447,46 @@ TEST(SidecarBuildSpecTest, CallbackTokenEnvAbsentWhenUnset)
             << "unexpected token env: " << e;
     }
 }
+
+// =========================================================================
+// M5 hardening — ReadonlyRootfs + Tmpfs on the sidecar
+// =========================================================================
+
+TEST(SidecarBuildSpecTest, ReadonlyRootfsIsTrue)
+{
+    // Lazytainer is stateless: it persists nothing to disk. The rootfs must
+    // be locked read-only unconditionally (no gate needed for the sidecar).
+    auto client = makeUnusedClient();
+    SidecarManager m{client, "img:test"};
+
+    auto spec = m.buildSpec(makeBaseCfg());
+    ASSERT_TRUE(spec.readonlyRootfs.has_value())
+        << "readonlyRootfs must be set on the sidecar spec";
+    EXPECT_TRUE(*spec.readonlyRootfs)
+        << "readonlyRootfs must be true (sidecar is stateless)";
+}
+
+TEST(SidecarBuildSpecTest, TmpfsContainsTmpEntry)
+{
+    // A /tmp tmpfs is required so the Go runtime + any scratch writes don't
+    // fail against the read-only rootfs.
+    auto client = makeUnusedClient();
+    SidecarManager m{client, "img:test"};
+
+    auto spec = m.buildSpec(makeBaseCfg());
+    EXPECT_FALSE(spec.tmpfs.empty())
+        << "sidecar spec must include at least one tmpfs entry";
+
+    bool hasTmp = false;
+    for (const auto& [path, opts] : spec.tmpfs) {
+        if (path == "/tmp") {
+            hasTmp = true;
+            // Opts should declare a non-zero size and sticky bit.
+            EXPECT_NE(opts.find("size="), std::string::npos)
+                << "/tmp tmpfs must specify a size";
+            EXPECT_NE(opts.find("1777"), std::string::npos)
+                << "/tmp tmpfs must use mode=1777 (sticky world-writable)";
+        }
+    }
+    EXPECT_TRUE(hasTmp) << "sidecar tmpfs list must include /tmp";
+}

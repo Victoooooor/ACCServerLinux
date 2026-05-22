@@ -208,7 +208,10 @@ acc::docker::ContainerCreateSpec buildAccContainerSpec(
     std::uint16_t         udpPort,
     std::uint16_t         tcpPort,
     const fs::path&       configDir,
-    const fs::path&       accBinaryHostPath)
+    const fs::path&       accBinaryHostPath,
+    std::int64_t          memoryBytes,
+    std::int64_t          nanoCpus,
+    std::int64_t          pidsLimit)
 {
     acc::docker::ContainerCreateSpec spec;
     spec.image = std::string{accImage};
@@ -258,6 +261,13 @@ acc::docker::ContainerCreateSpec buildAccContainerSpec(
     // and re-add nothing. no-new-privileges blocks setuid escalation paths.
     spec.capDrop    = {"ALL"};
     spec.securityOpt = {"no-new-privileges:true"};
+
+    // Resource limits (H1 — audit-security-selfhosted.md).
+    // Cap memory, hard CPU, and process-table size so a single runaway
+    // Wine process cannot starve the host or fork-bomb the kernel.
+    if (memoryBytes > 0) spec.memoryBytes = memoryBytes;
+    if (nanoCpus    > 0) spec.nanoCpus    = nanoCpus;
+    if (pidsLimit   > 0) spec.pidsLimit   = pidsLimit;
 
     return spec;
 }
@@ -394,7 +404,10 @@ drogon::Task<InstanceDetail> InstanceService::create(
         try {
             const auto spec = buildAccContainerSpec(
                 id, deps_.accImage, udpPort, tcpPort, cfgDir,
-                deps_.accBinaryHostPath);
+                deps_.accBinaryHostPath,
+                deps_.instanceMemoryBytes,
+                deps_.instanceNanoCpus,
+                deps_.instancePidsLimit);
             auto inspect = co_await deps_.docker->createContainer(spec);
             containerId = inspect.id;
             if (containerId.empty()) {

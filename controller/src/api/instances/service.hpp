@@ -200,6 +200,16 @@ struct ServiceDeps {
     // will drift).
     std::string controllerInternalUrl{"http://127.0.0.1:8080"};
 
+    // ---- Instance resource limits (H1) ---------------------------------
+    // Applied to the ACC instance container on create. Defaults mirror
+    // the ControllerConfig defaults (2 GiB / 2 CPUs / 512 pids) and are
+    // overridden by the matching CONTROLLER_INSTANCE_* env vars via
+    // main.cpp. Tests can leave these at default or set them explicitly
+    // to verify that buildAccContainerSpec wires them into the spec.
+    int64_t instanceMemoryBytes{2LL * 1024 * 1024 * 1024};  // 2 GiB
+    int64_t instanceNanoCpus{2'000'000'000LL};               // 2 CPUs
+    int64_t instancePidsLimit{512};
+
     // Clock function (epoch-second now). Defaults to system clock; tests
     // pin to a known value for deterministic created_at / updated_at.
     std::function<std::int64_t()> now;
@@ -287,7 +297,10 @@ private:
     std::uint16_t                 udpPort,
     std::uint16_t                 tcpPort,
     const std::filesystem::path&  configDir,
-    const std::filesystem::path&  accBinaryHostPath);
+    const std::filesystem::path&  accBinaryHostPath,
+    std::int64_t                  memoryBytes  = 2LL * 1024 * 1024 * 1024,
+    std::int64_t                  nanoCpus     = 2'000'000'000LL,
+    std::int64_t                  pidsLimit    = 512);
 
 // Generate a fresh 128-bit UUID (version 4) as a lowercase hex string with
 // dashes (8-4-4-4-12). Uses OpenSSL RAND_bytes for entropy.

@@ -944,3 +944,71 @@ TEST(InstanceServiceFreeHelpers, IsValidInstanceNameMatchesAuthPolicy)
     EXPECT_FALSE(isValidInstanceName("has space"));
     EXPECT_FALSE(isValidInstanceName(std::string(65, 'a')));
 }
+
+// =========================================================================
+// H1 — Resource limits (audit-security-selfhosted.md)
+// =========================================================================
+
+// buildAccContainerSpec must wire memory/nanoCpus/pidsLimit into the spec
+// when non-zero values are supplied, so the Docker daemon actually enforces
+// the cap. The free-function form is used here so the test can supply exact
+// values without going through ServiceDeps.
+TEST(InstanceServiceFreeHelpers, BuildAccContainerSpecSetsResourceLimitsWhenNonZero)
+{
+    const int64_t mem  = 2LL * 1024 * 1024 * 1024;  // 2 GiB
+    const int64_t cpu  = 2'000'000'000LL;             // 2 CPUs
+    const int64_t pids = 512;
+
+    auto spec = buildAccContainerSpec(
+        "lim-id", "acc-server-wine:test", 9231, 9232,
+        fs::path{"/tmp/cfg"}, fs::path{},
+        mem, cpu, pids);
+
+    ASSERT_TRUE(spec.memoryBytes.has_value());
+    EXPECT_EQ(*spec.memoryBytes, mem);
+
+    ASSERT_TRUE(spec.nanoCpus.has_value());
+    EXPECT_EQ(*spec.nanoCpus, cpu);
+
+    ASSERT_TRUE(spec.pidsLimit.has_value());
+    EXPECT_EQ(*spec.pidsLimit, pids);
+}
+
+TEST(InstanceServiceFreeHelpers, BuildAccContainerSpecOmitsLimitsWhenZero)
+{
+    // Passing 0 for any limit must leave the optional unset (Docker
+    // "absent == daemon default" semantics). This lets operators who
+    // explicitly set CONTROLLER_INSTANCE_*=0 opt out of a cap.
+    auto spec = buildAccContainerSpec(
+        "nolim-id", "acc-server-wine:test", 9231, 9232,
+        fs::path{"/tmp/cfg"}, fs::path{},
+        /*memoryBytes=*/0, /*nanoCpus=*/0, /*pidsLimit=*/0);
+
+    EXPECT_FALSE(spec.memoryBytes.has_value());
+    EXPECT_FALSE(spec.nanoCpus.has_value());
+    EXPECT_FALSE(spec.pidsLimit.has_value());
+}
+
+// Verify the full create() path flows limits from ServiceDeps into the spec
+// that is handed to the Docker fake.
+TEST_F(InstanceServiceTest, CreatePassesResourceLimitsToDockerSpec)
+{
+    deps_.instanceMemoryBytes = 1LL * 1024 * 1024 * 1024;  // 1 GiB
+    deps_.instanceNanoCpus    = 1'000'000'000LL;             // 1 CPU
+    deps_.instancePidsLimit   = 256;
+    service_ = std::make_unique<InstanceService>(deps_);
+
+    drogon::sync_wait(service_->create(makeRequest("limits-test"), ownerId_));
+
+    ASSERT_TRUE(fake_docker_->lastCreateSpec.has_value());
+    const auto& spec = *fake_docker_->lastCreateSpec;
+
+    ASSERT_TRUE(spec.memoryBytes.has_value());
+    EXPECT_EQ(*spec.memoryBytes, 1LL * 1024 * 1024 * 1024);
+
+    ASSERT_TRUE(spec.nanoCpus.has_value());
+    EXPECT_EQ(*spec.nanoCpus, 1'000'000'000LL);
+
+    ASSERT_TRUE(spec.pidsLimit.has_value());
+    EXPECT_EQ(*spec.pidsLimit, 256LL);
+}

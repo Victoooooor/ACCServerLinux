@@ -66,13 +66,12 @@ RUN set -eux; \
     # it in the trusted keyring.  This blocks a MITM that swaps the key for an
     # attacker-controlled one.
     #
-    # Expected WineHQ signing key fingerprint (as published at
-    # https://wiki.winehq.org/Debian and the WineHQ FAQ):
-    #   DA23 579A 74D4 AD9A F8AC B0B2 21C4 B9F2 F9F3 5AB9
-    # If the fingerprint printed below does NOT match, the build will fail.
-    #
-    # TODO before prod: re-verify this fingerprint against the canonical
-    # WineHQ FAQ page and the key hosted at https://dl.winehq.org/wine-builds/winehq.key
+    # Expected WineHQ packages signing key fingerprint (key id 76F1A20FF987672F),
+    # as published by WineHQ at https://dl.winehq.org/wine-builds/winehq.key and
+    # the WineHQ Debian wiki:
+    #   D43F 6401 4536 9C51 D786 DDEA 76F1 A20F F987 672F
+    # If the fingerprint printed below does NOT match, the build aborts.
+    # (Verified against the live key 2026-05-22.)
     mkdir -p /etc/apt/keyrings /tmp/winehq-key-work; \
     wget -qO /tmp/winehq-key-work/winehq.key \
         https://dl.winehq.org/wine-builds/winehq.key; \
@@ -86,7 +85,7 @@ RUN set -eux; \
         --fingerprint 2>/dev/null \
         | grep -E '^\s+[0-9A-F]{4}' \
         | tr -d ' '); \
-    EXPECTED_FP="DA23579A74D4AD9AF8ACB0B221C4B9F2F9F35AB9"; \
+    EXPECTED_FP="D43F640145369C51D786DDEA76F1A20FF987672F"; \
     echo "Downloaded WineHQ key fingerprint(s): ${DOWNLOADED_FP}"; \
     echo "Expected fingerprint:                 ${EXPECTED_FP}"; \
     if ! echo "${DOWNLOADED_FP}" | grep -qF "${EXPECTED_FP}"; then \

@@ -391,6 +391,21 @@ drogon::Task<drogon::HttpResponsePtr> doUpdateConfig(
 }  // namespace
 
 // =========================================================================
+// detail:: helpers (exposed via handlers.hpp for unit tests)
+// =========================================================================
+
+namespace detail {
+
+bool isStrictLoopback(std::string_view ip)
+{
+    return ip == "127.0.0.1"
+        || ip == "::1"
+        || ip.rfind("::ffff:127.", 0) == 0;
+}
+
+}  // namespace detail
+
+// =========================================================================
 // Route registration
 // =========================================================================
 //
@@ -531,39 +546,22 @@ void registerInstanceRoutes(drogon::HttpAppFramework& app, Dependencies deps)
     //   /wake.
     //
     // Legacy compat: rows created before migration 0002 have NULL in
-    // the column; for those we fall back to a loopback-source check so
-    // an upgrade doesn't strand running instances. New create() always
-    // populates a token; once every pre-0002 sidecar is recreated the
-    // legacy branch is unreachable.
+    // the column; for those we require a STRICT LOOPBACK peer (127.x /
+    // ::1 / ::ffff:127.x) — any non-loopback RFC1918 peer is rejected
+    // even for legacy rows (M2 fix). A startup WARN is emitted by the
+    // reconciler when NULL-token rows exist so operators know to
+    // recreate them. New create() always populates a token; once every
+    // pre-0002 sidecar is recreated the legacy branch is unreachable.
     //
     // No audit user since lazytainer has no session — we annotate via
     // `actor=system:lazytainer` in the audit details JSON instead.
+    // Strict loopback check: accept only 127.0.0.1, ::1, and the
+    // IPv4-mapped form ::ffff:127.x.x.x. RFC1918 ranges are intentionally
+    // NOT accepted — the broad fallback was removed as part of the M2
+    // security fix. Legacy NULL-token rows must still originate from the
+    // local loopback interface; any other RFC1918 peer is rejected.
     auto isLoopbackPeer = [](const drogon::HttpRequestPtr& req) -> bool {
-        const auto ip = req->getPeerAddr().toIp();
-        if (ip == "127.0.0.1" || ip == "::1"
-            || ip.rfind("::ffff:127.", 0) == 0) {
-            return true;
-        }
-        // Docker port-publish rewrites loopback-source requests to the
-        // bridge gateway. Accept any RFC1918 — this branch is reachable
-        // only when the matching DB row has a NULL token (legacy).
-        if (ip.rfind("10.", 0) == 0
-            || ip.rfind("192.168.", 0) == 0
-            || ip.rfind("::ffff:10.", 0) == 0
-            || ip.rfind("::ffff:192.168.", 0) == 0) {
-            return true;
-        }
-        if (ip.rfind("172.", 0) == 0 || ip.rfind("::ffff:172.", 0) == 0) {
-            const auto base = ip.rfind("::ffff:", 0) == 0 ? ip.substr(7) : ip;
-            const auto dot1 = base.find('.', 4);
-            if (dot1 != std::string::npos) {
-                try {
-                    const int second = std::stoi(base.substr(4, dot1 - 4));
-                    if (second >= 16 && second <= 31) return true;
-                } catch (...) { /* fall through */ }
-            }
-        }
-        return false;
+        return detail::isStrictLoopback(req->getPeerAddr().toIp());
     };
 
     auto registerInternalVerb = [&](const char* path, const char* verb,

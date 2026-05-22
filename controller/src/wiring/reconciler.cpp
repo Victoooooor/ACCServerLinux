@@ -55,6 +55,27 @@ drogon::Task<void> reconcileInstancesOnStartup(ReconcilerDeps deps)
         co_return;
     }
 
+    // M2 security check: warn if any instances still carry a NULL token
+    // (created before migration 0002). Those rows rely on a loopback-only
+    // peer check instead of the cryptographic token; operators should
+    // recreate them so each sidecar picks up a token-bearing env.
+    {
+        int nullTokenCount = 0;
+        for (const auto& r : rows) {
+            if (!r.internalToken.has_value() || r.internalToken->empty()) {
+                ++nullTokenCount;
+            }
+        }
+        if (nullTokenCount > 0) {
+            LOG_WARN << "reconciler: " << nullTokenCount
+                     << " instance(s) have no internal_token (legacy rows from"
+                        " before migration 0002). Their /api/internal/*/pause"
+                        " and /wake callbacks accept loopback-only peers."
+                        " Recreate these instances to issue a per-instance"
+                        " token and remove this warning.";
+        }
+    }
+
     LOG_INFO << "reconciler: inspecting " << rows.size() << " row(s)";
 
     int patched   = 0;

@@ -86,6 +86,23 @@ struct ControllerConfig {
     // shared reverse proxy.
     std::string controllerInternalUrl{"http://127.0.0.1:8080"};
 
+    // ---- Instance resource limits ---------------------------------------
+    // These are applied to every ACC instance container on creation.
+    // Defaults provide a safe ceiling that prevents a single runaway Wine
+    // process from starving the host. Operators can raise them via env.
+    //
+    // CONTROLLER_INSTANCE_MEMORY_BYTES — default 2 GiB (2147483648).
+    // Passed as HostConfig.Memory.
+    int64_t instanceMemoryBytes{2LL * 1024 * 1024 * 1024};  // 2 GiB
+
+    // CONTROLLER_INSTANCE_NANO_CPUS — default 2.0 CPUs (2_000_000_000 ns).
+    // Passed as HostConfig.NanoCpus (hard CFS quota).
+    int64_t instanceNanoCpus{2'000'000'000LL};
+
+    // CONTROLLER_INSTANCE_PIDS_LIMIT — default 512.
+    // Passed as HostConfig.PidsLimit.
+    int64_t instancePidsLimit{512};
+
     // ---- Cookie hardening ----------------------------------------------
     // If true, auth/endpoints sets the `Secure` attribute on the session
     // cookie. We default to false ONLY when the listener is bound to

@@ -85,6 +85,19 @@ bool parseInt(std::string_view s, int& out)
     }
 }
 
+bool parseInt64(std::string_view s, int64_t& out)
+{
+    try {
+        size_t end = 0;
+        const long long v = std::stoll(std::string{s}, &end);
+        if (end != s.size()) return false;
+        out = static_cast<int64_t>(v);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 }  // namespace
 
 ControllerConfig loadConfigFromEnv()
@@ -163,6 +176,43 @@ ControllerConfig loadConfigFromEnv()
 
     if (auto v = env("CONTROLLER_INTERNAL_URL"); !v.empty()) {
         c.controllerInternalUrl = trim(std::move(v));
+    }
+
+    // ---- Instance resource limits ----
+    if (auto v = env("CONTROLLER_INSTANCE_MEMORY_BYTES"); !v.empty()) {
+        int64_t parsed = 0;
+        if (parseInt64(trim(v), parsed) && parsed > 0) {
+            c.instanceMemoryBytes = parsed;
+        } else {
+            c.warnings.emplace_back(
+                "CONTROLLER_INSTANCE_MEMORY_BYTES invalid (\"" + v +
+                "\"); using default " +
+                std::to_string(c.instanceMemoryBytes));
+        }
+    }
+
+    if (auto v = env("CONTROLLER_INSTANCE_NANO_CPUS"); !v.empty()) {
+        int64_t parsed = 0;
+        if (parseInt64(trim(v), parsed) && parsed > 0) {
+            c.instanceNanoCpus = parsed;
+        } else {
+            c.warnings.emplace_back(
+                "CONTROLLER_INSTANCE_NANO_CPUS invalid (\"" + v +
+                "\"); using default " +
+                std::to_string(c.instanceNanoCpus));
+        }
+    }
+
+    if (auto v = env("CONTROLLER_INSTANCE_PIDS_LIMIT"); !v.empty()) {
+        int64_t parsed = 0;
+        if (parseInt64(trim(v), parsed) && parsed > 0) {
+            c.instancePidsLimit = parsed;
+        } else {
+            c.warnings.emplace_back(
+                "CONTROLLER_INSTANCE_PIDS_LIMIT invalid (\"" + v +
+                "\"); using default " +
+                std::to_string(c.instancePidsLimit));
+        }
     }
 
     // Cookie hardening defaults:

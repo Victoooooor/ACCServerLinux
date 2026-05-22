@@ -70,6 +70,15 @@ A non-technical user only needs:
   HTTPS to work in browsers anyway.
 * **`no-new-privileges`** is set on both services; the socket-proxy runs
   `read_only: true` with a `tmpfs` `/tmp`.
+* **Per-instance callback tokens** are 256-bit random values (RAND_bytes).
+  Each lives in the spawned lazytainer sidecar's env and in the
+  `instances.internal_token` SQLite column — both in plaintext. Anyone who
+  can reach the socket-proxy and issue a container-inspect call can read it.
+  This is bounded by the C1 host-firewall rule (see
+  `docs/audit-security-selfhosted.md`) that denies game uid 1000 from
+  `127.0.0.1:2375`; only the controller (bridge network) and lazytainer
+  sidecars (uid 0) can reach the proxy, and both hold the token legitimately.
+  To rotate a token, delete and recreate the instance.
 
 ---
 

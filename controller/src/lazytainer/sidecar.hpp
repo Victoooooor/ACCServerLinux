@@ -45,21 +45,19 @@ struct SidecarResourceLimits {
 
 class SidecarManager {
 public:
-    // Default image ref points at acc-lazytainer:latest — our local fork
-    // of vmorganp/Lazytainer with a small patch (in lazytainer-fork/)
-    // that honors LAZYTAINER_SELF_NAME env so self-discovery works under
-    // --network=host. Upstream relies on os.Hostname()-matches-container-
-    // short-id which breaks because Docker sets the container's hostname
-    // to the HOST's hostname in host-network mode. See docs/known-issues.md
-    // and SidecarManager::buildSpec for the matching env wiring.
+    // Default image ref points at acc-wake-proxy:latest — the per-instance
+    // UDP/TCP wake-proxy sidecar that replaces lazytainer. It runs bridged
+    // on the acc-instances network, publishes host ports, forwards game
+    // traffic to the ACC instance by Docker-DNS name, and fires the
+    // controller's token-gated wake/pause callbacks. Needs NO Docker access.
     //
-    // Build from this repo: `cd lazytainer-fork && docker build -t acc-lazytainer:latest .`
+    // Build from this repo: `cd udp-wake-proxy && docker build -t acc-wake-proxy:latest .`
     // logMaxSize / logMaxFiles: json-file logging driver limits emitted as
     // HostConfig.LogConfig on every sidecar container (M1 disk cap fix).
     // Defaults match ControllerConfig::containerLogMaxSize/Files.
     explicit SidecarManager(
         acc::docker::Client&  docker,
-        std::string           imageRef    = "acc-lazytainer:latest",
+        std::string           imageRef    = "acc-wake-proxy:latest",
         SidecarResourceLimits limits      = {},
         std::string           logMaxSize  = "10m",
         std::string           logMaxFiles = "3");

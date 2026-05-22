@@ -152,6 +152,22 @@ acc::docker::ContainerCreateSpec SidecarManager::buildSpec(
     // doesn't match `instances.internal_token` for this id. Emitted only
     // when callback URLs are set — without a callback there's nothing
     // for the token to authorize.
+    //
+    // Security note (L1 — accepted, low severity):
+    //   The token (256-bit, RAND_bytes) lives in two plaintext locations:
+    //     1. This env var — visible via `docker inspect <sidecar-container>`.
+    //     2. The `instances.internal_token` SQLite column.
+    //   Anyone who can reach the Tecnativa socket-proxy and issue
+    //   `GET /containers/<id>/json` (CONTAINERS=1 permits this) can read it.
+    //   Exposure is contained by the C1 host-firewall rule that blocks the
+    //   game uid (1000) from reaching the proxy on 127.0.0.1:2375 — the only
+    //   local processes that can reach the proxy are the controller (bridge)
+    //   and lazytainer sidecars (uid 0 / root), both of which already hold
+    //   the token legitimately.  The token cannot be changed in-place; to
+    //   rotate it, recreate the instance (UI: Delete → Create).
+    //   Longer-term: a Docker-free lazytainer fork would let us remove the
+    //   loopback proxy publish entirely, closing the inspect path at the root.
+    //   See docs/audit-security-selfhosted.md "L1" for the full trade-off.
     if (!cfg.callbackToken.empty()) {
         spec.env.emplace_back(
             std::string{"LAZYTAINER_CALLBACK_TOKEN="} + cfg.callbackToken);

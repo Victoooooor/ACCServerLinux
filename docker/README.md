@@ -80,6 +80,15 @@ A non-technical user only needs:
   mount, unbounded, and the controller cannot cap that through the Docker API.
   A dedicated `ext4` volume with a size limit (or a per-user filesystem quota)
   is the complementary safeguard.  See `docs/audit-security-selfhosted.md §M1`.
+* **Per-instance callback tokens** are 256-bit random values (RAND_bytes).
+  Each lives in the spawned lazytainer sidecar's env and in the
+  `instances.internal_token` SQLite column — both in plaintext. Anyone who
+  can reach the socket-proxy and issue a container-inspect call can read it.
+  This is bounded by the C1 host-firewall rule (see
+  `docs/audit-security-selfhosted.md`) that denies game uid 1000 from
+  `127.0.0.1:2375`; only the controller (bridge network) and lazytainer
+  sidecars (uid 0) can reach the proxy, and both hold the token legitimately.
+  To rotate a token, delete and recreate the instance.
 
 ### Reverse-proxy requirement (mandatory for any non-local access)
 

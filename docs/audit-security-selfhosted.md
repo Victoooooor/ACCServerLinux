@@ -237,6 +237,13 @@ lands, it also loses the need for Docker access.
 - **L1 — Callback token exposure.** The 256-bit token sits in the sidecar's env
   and in a plaintext DB column; `CONTAINERS=1` lets anything reaching the proxy
   `inspect` it. Tolerable once C1's firewall is in place; consider tightening.
+  **Applied (documented):** a comment in `controller/src/lazytainer/sidecar.cpp`
+  (at the `LAZYTAINER_CALLBACK_TOKEN` env push) records the trade-off: token is
+  256-bit RAND_bytes; exposure is bounded by the C1 firewall rule that blocks
+  game uid 1000 from loopback:2375; the only reachable callers (controller on
+  the bridge, lazytainer as uid 0) already hold the token legitimately; rotation
+  is instance-recreate. Long-term closure is the Docker-free lazytainer path (C1
+  fix #3) which removes the loopback proxy publish entirely.
 - **L2 — Rate-limit bucket sharing.** The login rate-limit keys on the socket
   peer (`controller/src/auth/.../endpoints.cpp` `peerIp` — correctly *not*
   trusting `X-Forwarded-For`), so all users behind a reverse proxy share one

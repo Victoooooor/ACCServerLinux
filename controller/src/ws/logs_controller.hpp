@@ -95,7 +95,12 @@ public:
     // Filter name MUST match the DrObject reflection identifier, which
     // includes the namespace path. acc::auth::RequireAuth is the same
     // filter the REST routes use — see auth/endpoints.cpp.
-    WS_ADD_PATH_VIA_REGEX(R"(^/ws/instance/[^/]+/logs/?$)",
+    //
+    // Charset `[A-Za-z0-9._-]{1,64}` mirrors the extractInstanceId()
+    // constraint in logs_controller.cpp so that Drogon's routing layer and
+    // our own extraction regex agree on what constitutes a valid instance id
+    // segment (L4 security hardening).
+    WS_ADD_PATH_VIA_REGEX(R"(^/ws/instance/[A-Za-z0-9._-]{1,64}/logs/?$)",
                           "acc::auth::RequireAuth");
     WS_PATH_LIST_END
 };

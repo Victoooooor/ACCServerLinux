@@ -474,4 +474,69 @@ TEST(LogsControllerE2E, FullFlow)
         EXPECT_TRUE(state->closed)
             << "connection to unknown instance should be closed by server";
     }
+
+    // -------- L4: charset constraint — disallowed character in id -----------
+    //
+    // The extractInstanceId regex was tightened from `[^/]+` to
+    // `[A-Za-z0-9._-]{1,64}` (L4 security hardening). Paths containing
+    // characters outside that set must be rejected with no event delivery.
+    // We test several representative disallowed characters.
+    {
+        const std::vector<std::string> badPaths = {
+            "/ws/instance/has space/logs",      // space
+            "/ws/instance/has@at/logs",         // '@'
+            "/ws/instance/has%2F/logs",         // percent-encoded slash
+            "/ws/instance/has!/logs",           // '!'
+            "/ws/instance/" + std::string(65, 'a') + "/logs",  // 65 chars > 64
+        };
+        for (const auto& badPath : badPaths) {
+            auto state = dialWs(badPath, cookie, /*wait=*/500ms);
+            std::lock_guard lock{state->mu};
+            EXPECT_TRUE(state->messages.empty())
+                << "disallowed-charset path '" << badPath
+                << "' should produce no events; got " << state->messages.size();
+            // The WS controller rejects the ID and closes the connection, OR
+            // the Drogon route regex never matches and the upgrade is refused.
+            // Either way the client should end up with no events.
+        }
+    }
+
+    // -------- L4: charset constraint — valid id with all allowed chars ------
+    //
+    // IDs that consist entirely of [A-Za-z0-9._-] must still pass through
+    // the regex and reach the DB-lookup step (which returns "not found",
+    // closing the connection — but NOT before the regex matched).
+    // We seed an instance with a name that uses the boundary chars and verify
+    // the connection is established long enough to receive the "not found"
+    // close, proving the regex matched.
+    {
+        const std::string validEdgeId = "Abc-123.ok_id";
+
+        // Seed the DB row for this edge-case id.
+        {
+            auto conn = testConnFactory();
+            acc::db::InstanceRow row{};
+            row.id        = validEdgeId;
+            row.name      = "charset-edge-test";
+            row.udpPort   = 19233;
+            row.tcpPort   = 19234;
+            row.status    = "running";
+            row.createdAt = 1;
+            row.updatedAt = 1;
+            row.configDir = "/tmp/acc-ws-charset-test";
+            acc::db::insertInstance(*conn, row);
+        }
+
+        // The controller should accept the upgrade (regex matches, DB found)
+        // and the connection stays open long enough to get backfill (empty).
+        const std::string validPath =
+            "/ws/instance/" + validEdgeId + "/logs";
+        auto state = dialWs(validPath, cookie, /*wait=*/800ms);
+        std::lock_guard lock{state->mu};
+        // The connection should NOT be immediately closed by the server —
+        // a valid id with an existing DB row means the upgrade succeeds.
+        EXPECT_FALSE(state->closed)
+            << "valid-charset instance id '" << validEdgeId
+            << "' should not be rejected by the WS regex";
+    }
 }

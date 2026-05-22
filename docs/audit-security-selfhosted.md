@@ -168,8 +168,10 @@ The new sidecar has none of the H4 surface:
 - **No host-net** — runs on the `acc-instances` bridge.
 - **No NET_RAW / NET_ADMIN** — it is a pure UDP NAT relay + HTTP callback
   client; packet capture is not needed.
-- **`capDrop: ALL`** + `no-new-privileges` + non-root (`nonroot:nonroot`
-  from the distroless base) + `read_only` rootfs.
+- **`capDrop: ALL`** + `no-new-privileges` + non-root (Dockerfile has
+  `USER nonroot:nonroot` from the distroless base; `buildSpec` in
+  `sidecar.cpp` overrides this to `user 65534:65534` — "nobody") +
+  `read_only` rootfs.
 - **Distroless static base** — no shell, no package manager, no wget.
 
 The original H4 issue (second C1-path via the sidecar) no longer exists.

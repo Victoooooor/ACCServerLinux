@@ -70,21 +70,22 @@ struct ControllerConfig {
     // Default lazytainer inactiveTimeout for newly-spawned instances.
     int idleTimeoutSeconds{1800};
 
-    // Name of the HOST network interface the lazytainer sidecar listens
-    // on. From CONTROLLER_HOST_NETIFACE. Default `eth0` (typical cloud
-    // VM); set explicitly on bare-metal hosts where the primary NIC is
-    // `eno1` / `enp*` / etc. Determine on the host via:
-    //   ip route get 8.8.8.8 | awk '/dev/ {print $5; exit}'
+    // DEAD under wake-proxy (was lazytainer's pcap NIC); unused.
+    // Env: CONTROLLER_HOST_NETIFACE. Retained; removal is out of scope.
     std::string hostNetInterface{"eth0"};
 
-    // Base URL the lazytainer sidecar POSTs back into for the
-    // loopback pause/wake callback. Set via CONTROLLER_INTERNAL_URL.
-    // Default `http://127.0.0.1:8080` works whenever the controller
-    // is published on host port 8080 (compose's
-    // ${CONTROLLER_HTTP_PORT:-8080}:8080). Override only if you've
-    // remapped the host port or run multiple controllers behind a
-    // shared reverse proxy.
-    std::string controllerInternalUrl{"http://127.0.0.1:8080"};
+    // Base URL the wake-proxy sidecar POSTs pause/wake callbacks to.
+    // Set via CONTROLLER_INTERNAL_URL. The sidecar runs on the
+    // acc-instances bridge and resolves the controller by Docker-DNS
+    // name; `acc-controller` is the compose service name. The callback
+    // is authenticated by a per-instance token (X-Callback-Token header)
+    // accepted from any peer that presents the matching value — the
+    // bridge/DNS model replaces the old loopback+source-IP gate.
+    //
+    // Empty => no callbacks emitted (the sidecar will not attempt to
+    // notify the controller; DB status will drift). This is NOT a
+    // Docker-pause fallback — the wake-proxy has no Docker socket access.
+    std::string controllerInternalUrl{"http://acc-controller:8080"};
 
     // ---- Instance resource limits ---------------------------------------
     // These are applied to every ACC instance container on creation.

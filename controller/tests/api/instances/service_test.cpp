@@ -338,7 +338,7 @@ TEST_F(InstanceServiceTest, CreateRefusesEmptyServerName)
 
 TEST_F(InstanceServiceTest, CreateGeneratesInternalTokenAndPlumbsToSidecar)
 {
-    // Default deps_.controllerInternalUrl ("http://127.0.0.1:8080") gets
+    // Default deps_.controllerInternalUrl ("http://acc-controller:8080") gets
     // the callback path activated, which is the only condition under
     // which we expect a token to be emitted.
     auto detail = drogon::sync_wait(

@@ -188,24 +188,19 @@ struct ServiceDeps {
     // Base port for allocation. Architecture default 9231.
     int basePort{9231};
 
-    // Name of the HOST network interface lazytainer sidecars should
-    // listen on (via libpcap counter) to detect wake-on-traffic. Set
-    // from CONTROLLER_HOST_NETIFACE env. Default `eth0` because that's
-    // what most cloud VMs name their primary NIC; on bare-metal Arch /
-    // modern systemd hosts it'll usually be `eno1` / `enp*` / etc.
-    // (run `ip route get 8.8.8.8` on the host to see the default).
+    // DEAD under wake-proxy (was lazytainer's pcap NIC); unused.
     std::string hostNetInterface{"eth0"};
 
-    // Base URL the lazytainer sidecar uses to POST pause/wake callbacks
-    // back into the controller. Sidecar runs on --network=host, so
-    // 127.0.0.1:<controller-host-port> reaches the controller's
-    // published port via host loopback. The /api/internal/* endpoints
-    // gate by source IP == loopback; from external networks they 403.
+    // Base URL the wake-proxy sidecar POSTs pause/wake callbacks to.
+    // The sidecar is bridged (acc-instances network) and resolves the
+    // controller by Docker-DNS name. Callbacks are authenticated by a
+    // per-instance token (X-Callback-Token) accepted from any peer
+    // that presents the matching value — the bridge/DNS model replaces
+    // the old loopback + source-IP gate.
     //
-    // Empty => no callbacks emitted, sidecar falls back to hitting
-    // Docker pause/unpause directly (faster, but the controller DB
-    // will drift).
-    std::string controllerInternalUrl{"http://127.0.0.1:8080"};
+    // Empty => no callbacks emitted (DB status drifts). This is NOT a
+    // Docker-pause fallback — the wake-proxy has no Docker socket access.
+    std::string controllerInternalUrl{"http://acc-controller:8080"};
 
     // ---- Instance resource limits (H1) ---------------------------------
     // Applied to the ACC instance container on create. Defaults mirror

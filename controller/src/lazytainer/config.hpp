@@ -49,8 +49,7 @@ struct SidecarConfig {
     // emitted as an env var or label.
     std::string targetContainerId;
 
-    // DEAD under wake-proxy (no pcap/poll); retained until the
-    // lazytainer-fork removal task, then delete.
+    // DEAD under wake-proxy — unused (full field removal deferred; touches the DTO/web schema).
     std::string netInterface{"eth0"};
 
     // Idle window: with zero qualifying traffic for this duration the
@@ -58,38 +57,29 @@ struct SidecarConfig {
     // matches architecture.md's recommended value (1800 seconds).
     std::chrono::seconds inactiveTimeout{std::chrono::minutes{30}};
 
-    // DEAD under wake-proxy (no pcap/poll); retained until the
-    // lazytainer-fork removal task, then delete.
+    // DEAD under wake-proxy — unused (full field removal deferred; touches the DTO/web schema).
     int minPacketThreshold{5};
 
-    // Optional callback URLs the patched lazytainer fork POSTs to
-    // instead of hitting the Docker pause/unpause API directly. When
-    // set, the sidecar treats these as authoritative — Docker is
-    // touched ONLY by the controller's lifecycle endpoint that the
-    // callback hits, which keeps the SQLite `instances.status` column
-    // and the actual container state in sync. Leave empty to fall back
-    // to upstream lazytainer behaviour (direct Docker API calls — fast
-    // but desyncs the controller DB).
+    // Callback URLs the wake-proxy POSTs to on idle/wake events. The
+    // controller's handler validates the X-Callback-Token header against
+    // `instances.internal_token` for the matching row and 401s on
+    // mismatch. The wake-proxy has no Docker socket access; leaving these
+    // empty means no callbacks are emitted and DB status will drift.
     //
-    // Typical values are
-    //   http://127.0.0.1:8080/api/internal/instances/<id>/pause
-    //   http://127.0.0.1:8080/api/internal/instances/<id>/wake
-    // The controller's handler validates the X-Lazytainer-Token header
-    // against the matching instances row before accepting the verb (see
-    // api/instances/handlers.cpp registerInternalVerb).
+    // Typical values (bridge model — resolved via Docker DNS):
+    //   http://acc-controller:8080/api/internal/instances/<id>/pause
+    //   http://acc-controller:8080/api/internal/instances/<id>/wake
+    // See api/instances/handlers.cpp registerInternalVerb.
     std::string pauseCallbackUrl;
     std::string wakeCallbackUrl;
 
-    // Bearer token the patched lazytainer fork includes in the
-    // `X-Lazytainer-Token` header on every callback POST. The controller
-    // checks the header against `instances.internal_token` for the
-    // matching row and 401s on mismatch. The matching column is generated
-    // and persisted by InstanceService::create() at the same moment this
-    // config is built; rotated when the instance is recreated (sidecar +
-    // ACC container both destroyed and respawned with a fresh token).
-    // Empty -> callback emitted without the header (legacy compat for
-    // pre-0002 rows; the handler accepts NULL-token rows without the
-    // header).
+    // Per-instance token the wake-proxy includes in the X-Callback-Token
+    // header on every callback POST. The controller checks it against
+    // `instances.internal_token` and 401s on mismatch. Generated and
+    // persisted by InstanceService::create(); rotated when the instance
+    // is recreated (sidecar + ACC container both destroyed and respawned
+    // with a fresh token). Empty -> callback accepted only for legacy
+    // NULL-token rows (pre-0002 migration).
     std::string callbackToken;
 
     // Docker bridge network the wake-proxy and its paired ACC instance
@@ -100,8 +90,7 @@ struct SidecarConfig {
     // CONTROLLER_INSTANCE_NETWORK via ServiceDeps::instanceNetwork.
     std::string network{"acc-instances"};
 
-    // DEAD under wake-proxy (no pcap/poll); retained until the
-    // lazytainer-fork removal task, then delete.
+    // DEAD under wake-proxy — unused (full field removal deferred; touches the DTO/web schema).
     std::chrono::seconds pollRate{std::chrono::seconds{5}};
 };
 

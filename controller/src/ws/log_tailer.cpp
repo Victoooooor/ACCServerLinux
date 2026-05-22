@@ -15,11 +15,15 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <ctime>
 #include <exception>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace acc::ws {
 
@@ -32,18 +36,30 @@ DockerLogStreamer::DockerLogStreamer(acc::docker::Client& client)
 {
 }
 
-drogon::Task<void> DockerLogStreamer::stream(std::string  containerId,
-                                             bool         follow,
-                                             ChunkCallback onChunk)
+drogon::Task<std::string> DockerLogStreamer::fetch(
+    std::string                                          containerId,
+    std::optional<std::chrono::system_clock::time_point> since)
 {
     acc::docker::LogOptions opts;
-    opts.follow       = follow;
+    opts.follow       = false;   // critical: follow never completes -> hangs
     opts.stdoutStream = true;
     opts.stderrStream = true;
-    opts.timestamps   = false;
+    opts.timestamps   = true;    // tailer needs per-line ts to advance + de-dupe
+    if (since) {
+        opts.since = since;
+    } else {
+        // First poll with no cursor: grab a bounded recent backlog so a
+        // freshly-opened log view shows history rather than only future lines.
+        opts.tail = std::string{"500"};
+    }
 
-    co_await client_.streamLogs(containerId, opts, std::move(onChunk));
-    co_return;
+    std::string body;
+    co_await client_.streamLogs(
+        containerId, opts,
+        [&body](int /*stream*/, std::string_view chunk) {
+            body.append(chunk.data(), chunk.size());
+        });
+    co_return body;
 }
 
 // -----------------------------------------------------------------------------
@@ -138,6 +154,52 @@ void splitLines(std::string_view chunk,
     }
 }
 
+// Parse the RFC3339Nano timestamp Docker prepends when `timestamps=1`, e.g.
+// "2026-05-22T18:48:38.123456789Z the actual log line". On success returns the
+// parsed instant and a view of the line content after the first space. On any
+// parse failure returns {nullopt, whole-line} so the caller still publishes the
+// line (it just can't advance/de-dupe by ts). UTC: Docker always emits 'Z'.
+std::pair<std::optional<std::chrono::system_clock::time_point>, std::string_view>
+parseTsPrefix(std::string_view line)
+{
+    const auto sp = line.find(' ');
+    if (sp == std::string_view::npos) return {std::nullopt, line};
+
+    const std::string ts{line.substr(0, sp)};
+    const std::string_view rest = line.substr(sp + 1);
+
+    int y, mo, d, h, mi, s;
+    if (std::sscanf(ts.c_str(), "%d-%d-%dT%d:%d:%d",
+                    &y, &mo, &d, &h, &mi, &s) != 6) {
+        return {std::nullopt, line};
+    }
+
+    long long nanos = 0;
+    if (const auto dot = ts.find('.'); dot != std::string::npos) {
+        std::string frac;
+        for (std::size_t i = dot + 1; i < ts.size() && std::isdigit(
+                 static_cast<unsigned char>(ts[i])); ++i) {
+            frac.push_back(ts[i]);
+        }
+        frac.resize(9, '0');   // pad (".123" -> 123ms) or truncate to ns
+        nanos = std::stoll(frac);
+    }
+
+    std::tm tm{};
+    tm.tm_year = y - 1900;
+    tm.tm_mon  = mo - 1;
+    tm.tm_mday = d;
+    tm.tm_hour = h;
+    tm.tm_min  = mi;
+    tm.tm_sec  = s;
+    const std::time_t secs = ::timegm(&tm);   // interpret as UTC (glibc)
+    if (secs == static_cast<std::time_t>(-1)) return {std::nullopt, line};
+
+    auto tp = std::chrono::system_clock::from_time_t(secs)
+            + std::chrono::nanoseconds{nanos};
+    return {tp, rest};
+}
+
 // Compute the next backoff delay in the (initial, max, factor) schedule.
 // `attempts` is the 1-based attempt counter (1 -> initial, 2 -> initial*factor,
 // ...). Capped at `max`.
@@ -192,74 +254,82 @@ drogon::Task<void> LogTailer::start(std::string instanceId,
     LOG_INFO << "log_tailer: starting for instance " << instanceId
              << " container " << containerId;
 
-    int                   attempts = 0;
-    std::string           carry;   // partial line spilled between chunks
+    int attempts = 0;   // consecutive fetch failures -> exponential backoff
+
+    // Query cursor (whole-second, fed to docker `since`) and the precise
+    // de-dupe cursor (nanosecond ts of the last line we actually published).
+    // Both nullopt on the first poll: fetch() then returns a recent backlog.
+    std::optional<std::chrono::system_clock::time_point> sinceCursor;
+    std::optional<std::chrono::system_clock::time_point> lastEmitted;
 
     while (!tail->cancel.load(std::memory_order_acquire)) {
+        bool ok = false;
         try {
-            auto& parser = parser_;
-            auto  weakBus = std::weak_ptr<InstanceEventBus>{bus};
-            auto  cancelFlag = std::weak_ptr<Tail>{tail};
-
-            // streamer_.stream() is a coroutine; it returns when the
-            // daemon closes the stream OR throws on transport error.
-            // We hand it a callback that splits frames into lines and
-            // publishes parsed events to the bus.
-            co_await streamer_.stream(
-                containerId,
-                /*follow=*/true,
-                [&parser, &carry, weakBus, cancelFlag](
-                    int /*streamId*/, std::string_view chunk) {
-                    // Stop accepting chunks if the tail was cancelled
-                    // between feeds. (The Docker client may still deliver
-                    // a buffered chunk after our cancel.)
-                    if (auto t = cancelFlag.lock(); !t || t->cancel.load(
-                            std::memory_order_acquire)) {
-                        return;
-                    }
-                    auto bb = weakBus.lock();
-                    if (!bb) return;
-
-                    std::vector<std::string> lines;
-                    splitLines(chunk, carry, lines);
-                    for (const auto& line : lines) {
-                        if (auto ev = parser.parseLine(line)) {
-                            bb->publish(std::move(*ev));
-                        }
-                    }
-                });
-
-            // Clean stream end (docker closed without throwing). Reset
-            // the backoff so the next reconnect starts at `initial`.
-            attempts = 0;
+            const std::string body =
+                co_await streamer_.fetch(containerId, sinceCursor);
 
             if (tail->cancel.load(std::memory_order_acquire)) break;
+
+            // Split into complete (newline-terminated) lines; a trailing
+            // partial line is discarded — the next poll re-fetches its
+            // second and parses it once whole. (Docker non-follow returns
+            // whole lines, so this is the rare process-mid-write case.)
+            std::string              discardCarry;
+            std::vector<std::string> lines;
+            splitLines(body, discardCarry, lines);
+
+            for (const auto& raw : lines) {
+                auto [ts, content] = parseTsPrefix(raw);
+
+                // De-dupe the whole-second overlap: docker `since` is
+                // second-granular, so each poll re-returns lines from the
+                // boundary second. Skip anything at/before the last emit.
+                if (ts && lastEmitted && *ts <= *lastEmitted) continue;
+
+                if (ts) {
+                    lastEmitted = *ts;
+                    // Next `since` = the second containing this line, so we
+                    // never skip a later line sharing that second.
+                    sinceCursor = std::chrono::time_point_cast<
+                        std::chrono::seconds>(*ts);
+                }
+
+                if (auto ev = parser_.parseLine(content)) {
+                    bus->publish(std::move(*ev));
+                }
+            }
+            ok = true;
+            attempts = 0;
         } catch (const std::exception& ex) {
-            LOG_WARN << "log_tailer: stream for instance " << instanceId
+            LOG_WARN << "log_tailer: fetch for instance " << instanceId
                      << " failed: " << ex.what();
         } catch (...) {
-            LOG_WARN << "log_tailer: stream for instance " << instanceId
+            LOG_WARN << "log_tailer: fetch for instance " << instanceId
                      << " failed: unknown exception";
         }
 
         if (tail->cancel.load(std::memory_order_acquire)) break;
 
-        ++attempts;
-        const auto delay = nextBackoff(backoff_, attempts);
-        LOG_INFO << "log_tailer: backoff " << delay.count() << "ms for instance "
-                 << instanceId << " (attempt " << attempts << ")";
+        // Sleep before the next poll: the steady poll interval on success,
+        // exponential backoff after a failure. Cooperative via Drogon's
+        // timer awaiter (loop defaults to the framework loop; tests inject).
+        std::chrono::milliseconds delay;
+        if (ok) {
+            delay = backoff_.pollInterval;
+        } else {
+            ++attempts;
+            delay = nextBackoff(backoff_, attempts);
+            LOG_INFO << "log_tailer: backoff " << delay.count()
+                     << "ms for instance " << instanceId
+                     << " (attempt " << attempts << ")";
+        }
 
-        // Sleep cooperatively via Drogon's timer awaiter. The delay is
-        // a double-seconds value to match drogon::sleepCoro's API. The
-        // loop pointer defaults to the framework's main loop; tests
-        // inject their own (an EventLoopThread).
         auto* loop = backoff_.loop != nullptr
                          ? backoff_.loop
                          : drogon::app().getLoop();
         if (loop != nullptr) {
-            const double seconds =
-                static_cast<double>(delay.count()) / 1000.0;
-            co_await drogon::sleepCoro(loop, seconds);
+            co_await drogon::sleepCoro(
+                loop, static_cast<double>(delay.count()) / 1000.0);
         }
     }
 

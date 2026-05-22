@@ -109,6 +109,17 @@ drogon::Task<void> reconcileInstancesOnStartup(ReconcilerDeps deps)
         }
 
         const auto desired = std::string{statusFor(inspect.state)};
+
+        // Resume log-tailing for any container that's live (running or
+        // paused) — independent of whether the DB status needs patching, so
+        // an already-correct "running" row still gets its tail re-armed
+        // after a controller restart. (*row.containerId is present: rows
+        // without a container_id were skipped above.)
+        if (deps.onRunningInstance
+            && (desired == kStatusRunning || desired == kStatusPaused)) {
+            deps.onRunningInstance(row.id, *row.containerId);
+        }
+
         if (desired == row.status) {
             ++unchanged;
             continue;

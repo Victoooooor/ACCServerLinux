@@ -235,6 +235,23 @@ struct ServiceDeps {
     // forwards traffic to the instance by Docker-DNS name. Matches
     // CONTROLLER_INSTANCE_NETWORK env var (default "acc-instances").
     std::string instanceNetwork{"acc-instances"};
+
+    // ---- Log-tailing lifecycle hooks -----------------------------------
+    // Wired by main.cpp to LogTailer so the controller starts streaming a
+    // container's `docker logs` into the per-instance event bus the moment
+    // the instance starts running, and stops when it is stopped/removed.
+    // architecture.md:171 ("on instance start -> tail logs"). Both optional:
+    // null => no-op, which is what the unit tests rely on.
+    //
+    // onInstanceStarted(instanceId, containerId): begin tailing. Fired after
+    //   start() has flipped the row to "running" (a pause/unpause does NOT
+    //   re-fire — the log follow-stream survives a docker pause).
+    // onInstanceStopped(instanceId): cancel the tail + drop the bus. Fired by
+    //   stop() and remove(); the stopped container's log stream has ended, so
+    //   leaving the tailer running would just spin in its reconnect backoff.
+    std::function<void(const std::string& instanceId,
+                       const std::string& containerId)> onInstanceStarted;
+    std::function<void(const std::string& instanceId)>  onInstanceStopped;
 };
 
 // ---------------------------------------------------------------------------

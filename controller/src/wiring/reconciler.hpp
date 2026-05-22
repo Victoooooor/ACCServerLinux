@@ -53,6 +53,15 @@ struct ReconcilerDeps {
 
     // Docker seam. Borrowed; lifetime managed by main.cpp.
     acc::api::instances::IDockerClient* docker{nullptr};
+
+    // Boot-time log-tail hook. Fired once per instance whose container is
+    // live (running OR paused) at startup, so the LogTailer resumes
+    // streaming docker logs into the event bus after a controller restart
+    // — instances started in a previous controller process would otherwise
+    // never get tailed (start() already fired in that dead process). Wired
+    // by main.cpp to logTailer.start(); null => no-op (tests).
+    std::function<void(const std::string& instanceId,
+                       const std::string& containerId)> onRunningInstance;
 };
 
 // Walk every row, inspect each container_id, patch row.status where it

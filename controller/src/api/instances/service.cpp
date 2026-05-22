@@ -605,6 +605,13 @@ drogon::Task<void> InstanceService::start(std::string_view id)
     row->status    = std::string{kStatusRunning};
     row->updatedAt = deps_.now();
     acc::db::updateInstance(*conn, *row);
+
+    // Begin streaming this container's docker logs into the event bus so the
+    // WS /ws/instance/<id>/logs endpoint has something to deliver. No-op when
+    // the hook isn't wired (unit tests).
+    if (deps_.onInstanceStarted) {
+        deps_.onInstanceStarted(std::string{id}, *row->containerId);
+    }
     co_return;
 }
 
@@ -686,6 +693,12 @@ drogon::Task<void> InstanceService::stop(std::string_view id)
     row->status    = std::string{kStatusStopped};
     row->updatedAt = deps_.now();
     acc::db::updateInstance(*conn, *row);
+
+    // Container is down; its log follow-stream has ended. Cancel the tail so
+    // it doesn't spin in reconnect backoff against a stopped container.
+    if (deps_.onInstanceStopped) {
+        deps_.onInstanceStopped(std::string{id});
+    }
     co_return;
 }
 
@@ -746,6 +759,11 @@ drogon::Task<bool> InstanceService::remove(std::string_view id)
                  << ") failed: " << ec.message();
     }
     acc::db::deleteInstance(*conn, id);
+
+    // Drop any running tail + its bus for this (now gone) instance.
+    if (deps_.onInstanceStopped) {
+        deps_.onInstanceStopped(std::string{id});
+    }
     co_return true;
 }
 

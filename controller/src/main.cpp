@@ -180,6 +180,23 @@ int main(int /*argc*/, char* /*argv*/[])
     acc::ws::DockerLogStreamer logStreamer{dockerClient};
     acc::ws::LogTailer         logTailer{logStreamer, busRegistry};
 
+    // Log-tail lifecycle adapters. logTailer outlives every closure here
+    // (it lives until app.run() returns at the end of main), so capturing
+    // it by reference is safe. start() runs a coroutine that completes only
+    // when stop() is called, so we fire-and-forget it onto the event loop
+    // via async_run rather than co_await-ing it. start()/stop() are both
+    // idempotent for a given instance id.
+    auto startTail = [&logTailer](const std::string& instanceId,
+                                  const std::string& containerId) {
+        drogon::async_run(
+            [&logTailer, instanceId, containerId]() -> drogon::Task<void> {
+                co_await logTailer.start(instanceId, containerId);
+            });
+    };
+    auto stopTail = [&logTailer](const std::string& instanceId) {
+        logTailer.stop(instanceId);
+    };
+
     // Instance service requires the IDockerClient + ISidecarManager seams.
     // The adapters wrap our concrete instances.
     auto dockerAdapter  = acc::api::instances::makeDockerClientAdapter(dockerClient);
@@ -212,6 +229,11 @@ int main(int /*argc*/, char* /*argv*/[])
     svcDeps.instanceReadonlyRootfs = cfg.instanceReadonlyRootfs;
     // Task 9: instanceNetwork from CONTROLLER_INSTANCE_NETWORK (default acc-instances).
     svcDeps.instanceNetwork       = cfg.instanceNetwork;
+    // Wire log-tailing: start a tail when an instance starts, drop it on
+    // stop/remove. Without this the WS log endpoint subscribes to a bus that
+    // nothing ever publishes to.
+    svcDeps.onInstanceStarted     = startTail;
+    svcDeps.onInstanceStopped     = stopTail;
     acc::api::instances::InstanceService instanceService{std::move(svcDeps)};
 
     // ---- 5. Route registration ------------------------------------------
@@ -284,6 +306,9 @@ int main(int /*argc*/, char* /*argv*/[])
         acc::wiring::ReconcilerDeps rdeps;
         rdeps.connectionFactory = connectionFactory;
         rdeps.docker            = dockerAdapter.get();
+        // Re-arm log-tailing for instances already live (running/paused) when
+        // the controller (re)starts — their start() fired in a previous process.
+        rdeps.onRunningInstance = startTail;
         app.getLoop()->queueInLoop([rdeps]() mutable {
             drogon::async_run(
                 [rdeps]() mutable -> drogon::Task<void> {

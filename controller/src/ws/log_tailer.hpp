@@ -37,6 +37,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -54,35 +55,44 @@ struct LogOptions;
 namespace acc::ws {
 
 // Abstract single-verb interface so LogTailer can be tested without
-// constructing an acc::docker::Client. The default production adapter is
-// DockerLogStreamer below.
+// constructing an acc::docker::Client.
 //
-// onChunk: invoked with (streamId, payload) for every Docker log frame.
-// follow: true => the implementation should stream until cancelled or
-//         the daemon closes the connection.
-// Throws on transport / HTTP error. The tailer reacts by backing off
-// and reconnecting until stop().
+// fetch() retrieves one batch of container log output and returns it as a
+// single string. This is a POLLING interface, not a streaming one: drogon
+// 1.9.x's HttpClient buffers the whole response body before the coroutine
+// resumes, so docker-logs `follow=1` never yields incrementally on a live
+// container (the await would block until the container stops). The tailer
+// therefore polls fetch() on an interval instead.
+//
+//   since: nullopt  => return a recent backlog (docker `tail=N`), used for
+//                      the very first poll so a freshly-opened log view has
+//                      history.
+//          time_pt  => docker `since=<unix-seconds>`. Whole-second
+//                      granularity (Docker API limit), so consecutive polls
+//                      re-fetch the boundary second; the tailer de-dupes by
+//                      the nanosecond `timestamps=1` prefix on each line.
+//
+// Returns the de-framed, RFC3339Nano-timestamp-prefixed log text. Throws on
+// transport / HTTP error; the tailer reacts by backing off and retrying.
 class LogStreamer {
 public:
-    using ChunkCallback = std::function<void(int stream, std::string_view chunk)>;
-
-    virtual drogon::Task<void> stream(std::string  containerId,
-                                      bool         follow,
-                                      ChunkCallback onChunk) = 0;
+    virtual drogon::Task<std::string> fetch(
+        std::string                                          containerId,
+        std::optional<std::chrono::system_clock::time_point> since) = 0;
 
     virtual ~LogStreamer() = default;
 };
 
-// Production adapter — wraps acc::docker::Client::streamLogs. Defined out
-// of line in log_tailer.cpp so we don't pull the full <docker/client.hpp>
-// into every TU that #includes this header.
+// Production adapter — wraps acc::docker::Client::streamLogs (non-follow).
+// Defined out of line in log_tailer.cpp so we don't pull the full
+// <docker/client.hpp> into every TU that #includes this header.
 class DockerLogStreamer : public LogStreamer {
 public:
     explicit DockerLogStreamer(acc::docker::Client& client);
 
-    drogon::Task<void> stream(std::string  containerId,
-                              bool         follow,
-                              ChunkCallback onChunk) override;
+    drogon::Task<std::string> fetch(
+        std::string                                          containerId,
+        std::optional<std::chrono::system_clock::time_point> since) override;
 
 private:
     acc::docker::Client& client_;
@@ -100,6 +110,9 @@ public:
         std::chrono::milliseconds max    {std::chrono::seconds{60}};
         double                    factor{2.0};
         trantor::EventLoop*       loop{nullptr};  // nullptr => drogon::app().getLoop()
+        // Delay between successful log polls. The live console lags real time
+        // by at most this interval. Tests dial it down to milliseconds.
+        std::chrono::milliseconds pollInterval{std::chrono::seconds{2}};
     };
 
     // streamer / busRegistry must outlive this tailer. Parser is held by

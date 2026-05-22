@@ -1,13 +1,19 @@
 // SPDX-License-Identifier: MIT
 //
-// Tests for LogTailer.
+// Tests for LogTailer (polling model).
 //
-// Strategy: implement the LogStreamer interface with a scripted source
-// (no real Docker client needed). The fake emits a queue of chunks (one
-// per call to stream()), each chunk fed verbatim into the tailer's
-// parsing pipeline. We drive the tailer on a real trantor EventLoop in
-// a background thread (no Drogon HTTP framework — just the event loop)
-// so the coroutine + sleepCoro work without spinning up the controller.
+// Strategy: implement the LogStreamer interface with a scripted source (no
+// real Docker client needed). Each call to fetch() pops the next scripted
+// "batch" (a string body, or a thrown exception); once the script is empty
+// fetch() returns "" so the tailer just keeps polling harmlessly until the
+// test stops it. We drive the tailer on a real trantor EventLoop in a
+// background thread (no Drogon HTTP framework — just the loop) so the
+// coroutine + sleepCoro work without spinning up the controller.
+//
+// Why polling: drogon 1.9.x's HttpClient buffers the whole response, so
+// docker-logs follow=1 never yields incrementally on a live container. The
+// tailer therefore polls non-follow `logs?since=…&timestamps=1` and de-dupes
+// the whole-second overlap by the per-line nanosecond timestamp.
 
 #include "ws/log_tailer.hpp"
 
@@ -23,9 +29,10 @@
 
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstddef>
+#include <functional>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <stdexcept>
 #include <string>
@@ -39,9 +46,8 @@ using namespace std::chrono_literals;
 
 namespace {
 
-// Wait for `pred()` to return true, polling every 5ms. Fails the test
-// (via ASSERT_*) if the deadline expires. Used so test assertions don't
-// race the background coroutine.
+// Wait for `pred()` to return true, polling every 5ms. Fails the test (via
+// ASSERT_*) if the deadline expires.
 ::testing::AssertionResult waitFor(std::function<bool()> pred,
                                    std::chrono::milliseconds deadline = 2000ms)
 {
@@ -54,194 +60,118 @@ namespace {
     return ::testing::AssertionFailure() << "predicate never became true";
 }
 
-// A scripted LogStreamer: each call to stream() pops the next "run" off
-// the script. A run is either:
-//   * a string of chunks to emit, then a clean return (mirrors docker
-//     closing the connection without error);
-//   * a thrown exception (mirrors docker daemon hiccup -> reconnect).
-//
-// The fake counts how many times stream() has been called so the test
-// can assert on reconnect behaviour.
+// A scripted LogStreamer. Each fetch() pops the next batch:
+//   * a string body -> returned verbatim (mirrors one docker-logs poll);
+//   * a throwMsg     -> thrown (mirrors a daemon hiccup -> backoff + retry).
+// When the script is exhausted, fetch() returns "" (mirrors "no new logs").
 class FakeStreamer : public LogStreamer {
 public:
-    struct Run {
-        std::vector<std::string> chunks;   // each emitted on a separate callback
-        std::string              throwMsg; // non-empty => throw after emitting
-        bool                     blockForever{false};   // for cancellation tests
+    struct Batch {
+        std::string body;
+        std::string throwMsg;   // non-empty => throw instead of returning body
     };
 
-    // Append a "clean" run to the script.
-    void scheduleClean(std::vector<std::string> chunks)
+    void scheduleBody(std::string body)
     {
         std::lock_guard lock{mu_};
-        Run r;
-        r.chunks = std::move(chunks);
-        script_.push(std::move(r));
+        script_.push(Batch{std::move(body), {}});
     }
 
-    // Append a "throwing" run to the script.
-    void scheduleThrow(std::string msg, std::vector<std::string> emitFirst = {})
+    void scheduleThrow(std::string msg)
     {
         std::lock_guard lock{mu_};
-        Run r;
-        r.chunks   = std::move(emitFirst);
-        r.throwMsg = std::move(msg);
-        script_.push(std::move(r));
+        script_.push(Batch{{}, std::move(msg)});
     }
 
-    // Append a "block forever" run — emits chunks then sits until the
-    // tailer cancels (callback's weak ptr unlocks).
-    void scheduleBlock(std::vector<std::string> chunks)
+    std::size_t callCount() const { return callCount_.load(std::memory_order_acquire); }
+
+    // Last `since` argument fetch() saw (for cursor-advance assertions).
+    std::optional<std::chrono::system_clock::time_point> lastSince() const
     {
         std::lock_guard lock{mu_};
-        Run r;
-        r.chunks       = std::move(chunks);
-        r.blockForever = true;
-        script_.push(std::move(r));
+        return lastSince_;
     }
 
-    std::size_t callCount() const
+    drogon::Task<std::string> fetch(
+        std::string                                          /*containerId*/,
+        std::optional<std::chrono::system_clock::time_point> since) override
     {
-        return callCount_.load(std::memory_order_acquire);
-    }
-
-    // Signal the streamer to stop blocking. Set this from the test once
-    // the assertions are done so the coroutine can unwind cleanly before
-    // the test body destroys the FakeStreamer.
-    void releaseBlock() { releaseBlock_.store(true, std::memory_order_release); }
-
-    // The loop pointer is required so the blocking-mode waits use
-    // drogon::sleepCoro (cooperative) instead of std::this_thread::sleep_for
-    // (which would block the trantor event loop and serialise every test).
-    void setLoop(trantor::EventLoop* l) { loop_ = l; }
-
-    // Number of stream() invocations currently suspended inside the fake.
-    // The test waits for this to reach 0 after releaseBlock() so the
-    // coroutine has fully unwound before the FakeStreamer is destroyed.
-    int activeStreams() const
-    {
-        return active_.load(std::memory_order_acquire);
-    }
-
-    drogon::Task<void> stream(std::string  /*containerId*/,
-                              bool         /*follow*/,
-                              ChunkCallback onChunk) override
-    {
-        active_.fetch_add(1, std::memory_order_acq_rel);
         callCount_.fetch_add(1, std::memory_order_acq_rel);
-
-        // RAII helper so we always decrement on exit (even via throw).
-        struct ActiveGuard {
-            std::atomic<int>* a;
-            ~ActiveGuard() { a->fetch_sub(1, std::memory_order_acq_rel); }
-        } guard{&active_};
-
-        Run r;
-        bool scriptEmpty = false;
+        Batch b;
+        bool empty = false;
         {
             std::lock_guard lock{mu_};
+            lastSince_ = since;
             if (script_.empty()) {
-                scriptEmpty = true;
+                empty = true;
             } else {
-                r = std::move(script_.front());
+                b = std::move(script_.front());
                 script_.pop();
             }
         }
-        if (scriptEmpty) {
-            // Mirror real Docker follow-mode: park until released. Use
-            // cooperative sleep so the trantor loop keeps processing
-            // other work (parallel tests, the tailer's own poll points).
-            while (!releaseBlock_.load(std::memory_order_acquire)) {
-                if (loop_) co_await drogon::sleepCoro(loop_, 0.005);
-                else std::this_thread::sleep_for(5ms);
-            }
-            co_return;
-        }
-
-        for (const auto& c : r.chunks) {
-            onChunk(/*stream=*/1, c);
-        }
-        if (r.blockForever) {
-            while (!releaseBlock_.load(std::memory_order_acquire)) {
-                if (loop_) co_await drogon::sleepCoro(loop_, 0.005);
-                else std::this_thread::sleep_for(5ms);
-            }
-        }
-        if (!r.throwMsg.empty()) {
-            throw std::runtime_error(r.throwMsg);
-        }
-        co_return;
+        if (empty) co_return std::string{};
+        if (!b.throwMsg.empty()) throw std::runtime_error(b.throwMsg);
+        co_return b.body;
     }
 
 private:
-    mutable std::mutex       mu_;
-    std::queue<Run>          script_;
-    std::atomic<std::size_t> callCount_{0};
-    std::atomic<int>         active_{0};
-    std::atomic<bool>        releaseBlock_{false};
-    trantor::EventLoop*      loop_{nullptr};
+    mutable std::mutex                                    mu_;
+    std::queue<Batch>                                     script_;
+    std::atomic<std::size_t>                              callCount_{0};
+    std::optional<std::chrono::system_clock::time_point>  lastSince_;
 };
-
-}  // namespace
-
-// =========================================================================
-// Single-event-loop harness — one EventLoopThread shared across tests.
-// =========================================================================
-
-namespace {
 
 trantor::EventLoopThread& loopThread()
 {
     static trantor::EventLoopThread t{"ws-test-loop"};
-    static const int kStart = [&]() {
-        t.run();
-        return 0;
-    }();
+    static const int kStart = [&]() { t.run(); return 0; }();
     (void)kStart;
     return t;
 }
 
-trantor::EventLoop* testLoop()
+trantor::EventLoop* testLoop() { return loopThread().getLoop(); }
+
+LogTailer::BackoffConfig fastBackoff()
 {
-    return loopThread().getLoop();
+    LogTailer::BackoffConfig b;
+    b.initial      = 5ms;
+    b.max          = 30ms;
+    b.factor       = 1.5;
+    b.pollInterval = 10ms;   // poll briskly so tests don't wait on 2s prod cadence
+    b.loop         = testLoop();
+    return b;
+}
+
+void startTailOnLoop(LogTailer& tailer, std::string id, std::string container)
+{
+    testLoop()->queueInLoop([&tailer, id, container]() {
+        drogon::async_run([&tailer, id, container]() -> drogon::Task<void> {
+            co_await tailer.start(id, container);
+            co_return;
+        });
+    });
 }
 
 }  // namespace
 
 // =========================================================================
-// Basic streaming: a scripted log stream produces parsed events on the bus.
+// One poll batch -> parsed events on the bus.
 // =========================================================================
 
 TEST(LogTailerTest, EmitsParsedEventsToBus)
 {
-    FakeStreamer   streamer;
-    streamer.setLoop(testLoop());
-    BusRegistry    registry;
-    LogTailer::BackoffConfig backoff;
-    backoff.initial = 10ms;
-    backoff.max     = 50ms;
-    backoff.loop    = testLoop();
+    FakeStreamer streamer;
+    BusRegistry  registry;
+    LogTailer    tailer{streamer, registry, fastBackoff()};
 
-    LogTailer tailer{streamer, registry, backoff};
-
-    // The parser recognises lines like "Server starting with version 42",
-    // "1 client(s) online", "Track spa was set and updated", etc.
-    streamer.scheduleClean({
+    streamer.scheduleBody(
         "Server starting with version 42\n"
         "1 client(s) online\n"
-        "Track spa was set and updated\n"
-    });
+        "Track spa was set and updated\n");
 
-    testLoop()->queueInLoop([&]() {
-        drogon::async_run([&]() -> drogon::Task<void> {
-            co_await tailer.start("inst-A", "container-xyz");
-            co_return;
-        });
-    });
+    startTailOnLoop(tailer, "inst-A", "container-xyz");
 
     auto bus = registry.getOrCreate("inst-A");
-
-    // Wait for parser to publish three events.
     ASSERT_TRUE(waitFor([&]() { return bus->bufferedCount() >= 3u; }));
 
     const auto events = bus->recent(10);
@@ -249,46 +179,28 @@ TEST(LogTailerTest, EmitsParsedEventsToBus)
     EXPECT_TRUE(std::holds_alternative<acc::log::ServerStartingEvent>(events[0]));
     EXPECT_TRUE(std::holds_alternative<acc::log::NrClientsOnlineEvent>(events[1]));
     EXPECT_TRUE(std::holds_alternative<acc::log::TrackEvent>(events[2]));
-
     EXPECT_EQ(std::get<acc::log::ServerStartingEvent>(events[0]).version, 42);
     EXPECT_EQ(std::get<acc::log::NrClientsOnlineEvent>(events[1]).clients, 1);
     EXPECT_EQ(std::get<acc::log::TrackEvent>(events[2]).track, "spa");
 
     tailer.stop("inst-A");
-    streamer.releaseBlock();
-    // Wait for the coroutine to fully unwind so destruction of `streamer`
-    // and `tailer` doesn't race with the suspended frame.
     EXPECT_TRUE(waitFor([&]() { return !tailer.isActive("inst-A"); }));
-    EXPECT_TRUE(waitFor([&]() { return streamer.activeStreams() == 0; }));
 }
 
 // =========================================================================
-// Lines split across two chunks reassemble correctly.
+// Events accumulate across multiple polls (successive non-empty batches).
 // =========================================================================
 
-TEST(LogTailerTest, ChunksSplitMidLineReassemble)
+TEST(LogTailerTest, EmitsAcrossMultiplePolls)
 {
-    FakeStreamer   streamer;
-    streamer.setLoop(testLoop());
-    BusRegistry    registry;
-    LogTailer::BackoffConfig backoff;
-    backoff.initial = 10ms;
-    backoff.loop    = testLoop();
+    FakeStreamer streamer;
+    BusRegistry  registry;
+    LogTailer    tailer{streamer, registry, fastBackoff()};
 
-    LogTailer tailer{streamer, registry, backoff};
+    streamer.scheduleBody("Server starting with version 9\n");
+    streamer.scheduleBody("1 client(s) online\nTrack monza was set and updated\n");
 
-    // Two chunks: the first ends mid-line, second completes it.
-    streamer.scheduleClean({
-        "Server starting with version 9\n1 cli",
-        "ent(s) online\nTrack monza was set and updated\n",
-    });
-
-    testLoop()->queueInLoop([&]() {
-        drogon::async_run([&]() -> drogon::Task<void> {
-            co_await tailer.start("inst-S", "container");
-            co_return;
-        });
-    });
+    startTailOnLoop(tailer, "inst-S", "container");
 
     auto bus = registry.getOrCreate("inst-S");
     ASSERT_TRUE(waitFor([&]() { return bus->bufferedCount() >= 3u; }));
@@ -300,40 +212,24 @@ TEST(LogTailerTest, ChunksSplitMidLineReassemble)
     EXPECT_EQ(std::get<acc::log::TrackEvent>(events[2]).track, "monza");
 
     tailer.stop("inst-S");
-    streamer.releaseBlock();
     EXPECT_TRUE(waitFor([&]() { return !tailer.isActive("inst-S"); }));
-    EXPECT_TRUE(waitFor([&]() { return streamer.activeStreams() == 0; }));
 }
 
 // =========================================================================
-// Streamer throws => tailer reconnects (calls stream() again).
+// fetch() throws => tailer backs off and retries (calls fetch() again).
 // =========================================================================
 
-TEST(LogTailerTest, ReconnectsAfterStreamThrows)
+TEST(LogTailerTest, RetriesAfterFetchThrows)
 {
-    FakeStreamer   streamer;
-    streamer.setLoop(testLoop());
-    BusRegistry    registry;
-    LogTailer::BackoffConfig backoff;
-    backoff.initial = 5ms;
-    backoff.max     = 20ms;
-    backoff.factor  = 1.5;
-    backoff.loop    = testLoop();
+    FakeStreamer streamer;
+    BusRegistry  registry;
+    LogTailer    tailer{streamer, registry, fastBackoff()};
 
-    LogTailer tailer{streamer, registry, backoff};
+    streamer.scheduleThrow("daemon hiccup");
+    streamer.scheduleBody("Server starting with version 1\n1 client(s) online\n");
 
-    streamer.scheduleThrow("daemon hiccup",
-                           {"Server starting with version 1\n"});
-    streamer.scheduleClean({"1 client(s) online\n"});
+    startTailOnLoop(tailer, "inst-R", "container");
 
-    testLoop()->queueInLoop([&]() {
-        drogon::async_run([&]() -> drogon::Task<void> {
-            co_await tailer.start("inst-R", "container");
-            co_return;
-        });
-    });
-
-    // Wait for both runs to consume (callCount == 2 means reconnect happened).
     ASSERT_TRUE(waitFor([&]() { return streamer.callCount() >= 2u; }));
     auto bus = registry.getOrCreate("inst-R");
     ASSERT_TRUE(waitFor([&]() { return bus->bufferedCount() >= 2u; }));
@@ -344,9 +240,50 @@ TEST(LogTailerTest, ReconnectsAfterStreamThrows)
     EXPECT_TRUE(std::holds_alternative<acc::log::NrClientsOnlineEvent>(events[1]));
 
     tailer.stop("inst-R");
-    streamer.releaseBlock();
     EXPECT_TRUE(waitFor([&]() { return !tailer.isActive("inst-R"); }));
-    EXPECT_TRUE(waitFor([&]() { return streamer.activeStreams() == 0; }));
+}
+
+// =========================================================================
+// Whole-second `since` overlap is de-duped by the nanosecond ts prefix.
+// =========================================================================
+
+TEST(LogTailerTest, DedupesOverlappingTimestampedLines)
+{
+    FakeStreamer streamer;
+    BusRegistry  registry;
+    LogTailer    tailer{streamer, registry, fastBackoff()};
+
+    // Poll 1: two lines at :01 and :02.
+    streamer.scheduleBody(
+        "2026-05-22T10:00:01.000000000Z Server starting with version 1\n"
+        "2026-05-22T10:00:02.000000000Z 1 client(s) online\n");
+    // Poll 2: re-returns the :02 line (the second-boundary overlap) plus a new
+    // :03 line. The :02 line must NOT be published again.
+    streamer.scheduleBody(
+        "2026-05-22T10:00:02.000000000Z 1 client(s) online\n"
+        "2026-05-22T10:00:03.000000000Z Track spa was set and updated\n");
+
+    startTailOnLoop(tailer, "inst-D", "container");
+
+    auto bus = registry.getOrCreate("inst-D");
+    // Three distinct events; wait for the third, then confirm no 4th appears.
+    ASSERT_TRUE(waitFor([&]() { return bus->bufferedCount() >= 3u; }));
+    std::this_thread::sleep_for(60ms);   // allow extra polls to (not) double-emit
+    EXPECT_EQ(bus->bufferedCount(), 3u)
+        << "the overlapping :02 line must not be published twice";
+
+    const auto events = bus->recent(10);
+    ASSERT_EQ(events.size(), 3u);
+    EXPECT_TRUE(std::holds_alternative<acc::log::ServerStartingEvent>(events[0]));
+    EXPECT_TRUE(std::holds_alternative<acc::log::NrClientsOnlineEvent>(events[1]));
+    EXPECT_TRUE(std::holds_alternative<acc::log::TrackEvent>(events[2]));
+
+    // After consuming a timestamped line the next poll's `since` advances off
+    // the nullopt (backlog) cursor to a concrete instant.
+    EXPECT_TRUE(streamer.lastSince().has_value());
+
+    tailer.stop("inst-D");
+    EXPECT_TRUE(waitFor([&]() { return !tailer.isActive("inst-D"); }));
 }
 
 // =========================================================================
@@ -355,42 +292,22 @@ TEST(LogTailerTest, ReconnectsAfterStreamThrows)
 
 TEST(LogTailerTest, DoubleStartIsNoOp)
 {
-    FakeStreamer   streamer;
-    streamer.setLoop(testLoop());
-    BusRegistry    registry;
-    LogTailer::BackoffConfig backoff;
-    backoff.initial = 10ms;
-    backoff.loop    = testLoop();
+    FakeStreamer streamer;
+    BusRegistry  registry;
+    LogTailer    tailer{streamer, registry, fastBackoff()};
 
-    LogTailer tailer{streamer, registry, backoff};
+    streamer.scheduleBody("Server starting with version 1\n");
 
-    streamer.scheduleClean({"Server starting with version 1\n"});
-
-    testLoop()->queueInLoop([&]() {
-        drogon::async_run([&]() -> drogon::Task<void> {
-            co_await tailer.start("inst-D", "c1");
-            co_return;
-        });
-    });
-
-    ASSERT_TRUE(waitFor([&]() { return tailer.isActive("inst-D"); }));
+    startTailOnLoop(tailer, "inst-D2", "c1");
+    ASSERT_TRUE(waitFor([&]() { return tailer.isActive("inst-D2"); }));
     EXPECT_EQ(tailer.activeCount(), 1u);
 
-    // Second start should not register a second tail.
-    testLoop()->queueInLoop([&]() {
-        drogon::async_run([&]() -> drogon::Task<void> {
-            co_await tailer.start("inst-D", "c2");
-            co_return;
-        });
-    });
-    // Give the no-op coroutine time to dispatch and complete.
+    startTailOnLoop(tailer, "inst-D2", "c2");
     std::this_thread::sleep_for(50ms);
     EXPECT_EQ(tailer.activeCount(), 1u);
 
-    tailer.stop("inst-D");
-    streamer.releaseBlock();
-    EXPECT_TRUE(waitFor([&]() { return !tailer.isActive("inst-D"); }));
-    EXPECT_TRUE(waitFor([&]() { return streamer.activeStreams() == 0; }));
+    tailer.stop("inst-D2");
+    EXPECT_TRUE(waitFor([&]() { return !tailer.isActive("inst-D2"); }));
 }
 
 // =========================================================================
@@ -399,22 +316,12 @@ TEST(LogTailerTest, DoubleStartIsNoOp)
 
 TEST(LogTailerTest, StopRemovesBusFromRegistry)
 {
-    FakeStreamer   streamer;
-    streamer.setLoop(testLoop());
-    BusRegistry    registry;
-    LogTailer::BackoffConfig backoff;
-    backoff.initial = 10ms;
-    backoff.loop    = testLoop();
+    FakeStreamer streamer;
+    BusRegistry  registry;
+    LogTailer    tailer{streamer, registry, fastBackoff()};
 
-    LogTailer tailer{streamer, registry, backoff};
-    streamer.scheduleClean({"Server starting with version 1\n"});
-
-    testLoop()->queueInLoop([&]() {
-        drogon::async_run([&]() -> drogon::Task<void> {
-            co_await tailer.start("inst-X", "container");
-            co_return;
-        });
-    });
+    streamer.scheduleBody("Server starting with version 1\n");
+    startTailOnLoop(tailer, "inst-X", "container");
 
     auto bus = registry.getOrCreate("inst-X");
     ASSERT_TRUE(waitFor([&]() { return bus->bufferedCount() >= 1u; }));
@@ -422,9 +329,6 @@ TEST(LogTailerTest, StopRemovesBusFromRegistry)
     EXPECT_TRUE(registry.contains("inst-X"));
     tailer.stop("inst-X");
     EXPECT_FALSE(registry.contains("inst-X"));
-    // The shared_ptr we hold is still valid; the bus we held is cleared.
     EXPECT_EQ(bus->bufferedCount(), 0u);
-    streamer.releaseBlock();
     EXPECT_TRUE(waitFor([&]() { return !tailer.isActive("inst-X"); }));
-    EXPECT_TRUE(waitFor([&]() { return streamer.activeStreams() == 0; }));
 }

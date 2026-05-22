@@ -659,6 +659,109 @@ TEST_F(InstanceServiceTest, StopFromPausedTransitionsToStopped)
     EXPECT_EQ(row->status, "stopped");
 }
 
+// =========================================================================
+// Log-tail lifecycle hooks (onInstanceStarted / onInstanceStopped)
+//
+// These hooks are how main.cpp drives the LogTailer: without them the WS
+// /ws/instance/<id>/logs endpoint subscribes to an event bus that nothing
+// ever publishes to. We assert the service fires them at the right moments
+// with the right arguments. The hooks themselves are no-ops by default so
+// every other test in this file is unaffected.
+// =========================================================================
+
+namespace {
+struct TailHookSpy {
+    std::vector<std::pair<std::string, std::string>> started;  // (id, containerId)
+    std::vector<std::string>                         stopped;  // (id)
+};
+}  // namespace
+
+TEST_F(InstanceServiceTest, StartFiresOnInstanceStartedWithContainerId)
+{
+    TailHookSpy spy;
+    deps_.onInstanceStarted = [&spy](const std::string& id,
+                                     const std::string& containerId) {
+        spy.started.push_back({id, containerId});
+    };
+    deps_.onInstanceStopped = [&spy](const std::string& id) {
+        spy.stopped.push_back(id);
+    };
+    service_ = std::make_unique<InstanceService>(deps_);
+
+    auto d = drogon::sync_wait(service_->create(makeRequest("tail-start"), ownerId_));
+    ASSERT_TRUE(d.containerId.has_value());
+
+    // create() must NOT start tailing (container isn't running yet).
+    EXPECT_TRUE(spy.started.empty())
+        << "create() must not fire onInstanceStarted";
+
+    drogon::sync_wait(service_->start(d.summary.id));
+
+    ASSERT_EQ(spy.started.size(), 1u);
+    EXPECT_EQ(spy.started.front().first, d.summary.id);
+    EXPECT_EQ(spy.started.front().second, *d.containerId)
+        << "tail must target the instance's docker container id";
+    EXPECT_TRUE(spy.stopped.empty());
+}
+
+TEST_F(InstanceServiceTest, StopFiresOnInstanceStopped)
+{
+    TailHookSpy spy;
+    deps_.onInstanceStopped = [&spy](const std::string& id) {
+        spy.stopped.push_back(id);
+    };
+    service_ = std::make_unique<InstanceService>(deps_);
+
+    auto d = drogon::sync_wait(service_->create(makeRequest("tail-stop"), ownerId_));
+    drogon::sync_wait(service_->start(d.summary.id));
+    drogon::sync_wait(service_->stop(d.summary.id));
+
+    ASSERT_EQ(spy.stopped.size(), 1u);
+    EXPECT_EQ(spy.stopped.front(), d.summary.id);
+}
+
+TEST_F(InstanceServiceTest, RemoveFiresOnInstanceStopped)
+{
+    TailHookSpy spy;
+    deps_.onInstanceStopped = [&spy](const std::string& id) {
+        spy.stopped.push_back(id);
+    };
+    service_ = std::make_unique<InstanceService>(deps_);
+
+    auto d = drogon::sync_wait(service_->create(makeRequest("tail-rm"), ownerId_));
+    drogon::sync_wait(service_->start(d.summary.id));
+    drogon::sync_wait(service_->remove(d.summary.id));
+
+    // At least one stop signal for this id (stop() during remove may also
+    // fire it; the tail's stop() is idempotent so duplicates are harmless).
+    ASSERT_FALSE(spy.stopped.empty());
+    for (const auto& s : spy.stopped) EXPECT_EQ(s, d.summary.id);
+}
+
+TEST_F(InstanceServiceTest, PauseWakeDoNotReFireTailHooks)
+{
+    // A docker pause/unpause keeps the container — and its log follow-stream
+    // — alive, so the tail must NOT be torn down on pause nor re-armed on
+    // wake. Only the initial start fires onInstanceStarted.
+    TailHookSpy spy;
+    deps_.onInstanceStarted = [&spy](const std::string& id,
+                                     const std::string& containerId) {
+        spy.started.push_back({id, containerId});
+    };
+    deps_.onInstanceStopped = [&spy](const std::string& id) {
+        spy.stopped.push_back(id);
+    };
+    service_ = std::make_unique<InstanceService>(deps_);
+
+    auto d = drogon::sync_wait(service_->create(makeRequest("tail-pw"), ownerId_));
+    drogon::sync_wait(service_->start(d.summary.id));
+    drogon::sync_wait(service_->pause(d.summary.id));
+    drogon::sync_wait(service_->wake(d.summary.id));
+
+    EXPECT_EQ(spy.started.size(), 1u) << "wake must not re-fire onInstanceStarted";
+    EXPECT_TRUE(spy.stopped.empty())  << "pause must not fire onInstanceStopped";
+}
+
 TEST_F(InstanceServiceTest, NotFoundExceptionsForUnknownId)
 {
     EXPECT_THROW({

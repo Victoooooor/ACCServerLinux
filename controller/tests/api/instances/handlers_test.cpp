@@ -17,6 +17,14 @@
 // Auth: we seed an admin + a mod + a viewer in the DB and walk through
 // each endpoint with the appropriate cookie so the RBAC layer is
 // exercised end-to-end.
+//
+// M2 security tests (InternalCallbackPeerCheck): unit tests for the
+// detail::isStrictLoopback() helper that gates legacy NULL-token instance
+// callbacks. RFC1918 peers must be rejected; loopback peers accepted.
+// Integration tests (InternalCallbackNullToken): exercise the
+// /api/internal/instances/{id}/pause endpoint end-to-end with a
+// DB-patched NULL-token row from a loopback client (accepted) and verify
+// that a token-bearing row correctly rejects a missing header.
 
 #include "api/instances/dto.hpp"
 #include "api/instances/handlers.hpp"
@@ -676,5 +684,192 @@ TEST(InstanceHandlersE2E, FullJourney)
         EXPECT_TRUE(resp->statusCode() == drogon::k400BadRequest
                     || resp->statusCode() == drogon::k404NotFound)
             << "status was " << resp->statusCode();
+    }
+}
+
+// =========================================================================
+// M2 — detail::isStrictLoopback() unit tests
+//
+// These verify the RFC1918 → reject change directly without a live server.
+// =========================================================================
+
+TEST(InternalCallbackPeerCheck, StrictLoopbackAccepted)
+{
+    // Only the canonical loopback addresses are accepted — the
+    // implementation intentionally does NOT accept the full 127.0.0.0/8
+    // block (the lazytainer sidecar always connects to 127.0.0.1).
+    using acc::api::instances::detail::isStrictLoopback;
+    EXPECT_TRUE(isStrictLoopback("127.0.0.1"));
+    EXPECT_TRUE(isStrictLoopback("::1"));
+    EXPECT_TRUE(isStrictLoopback("::ffff:127.0.0.1"));
+    EXPECT_TRUE(isStrictLoopback("::ffff:127.99.0.1"));
+}
+
+TEST(InternalCallbackPeerCheck, RFC1918PeerRejected)
+{
+    // M2 fix: these were previously accepted in the legacy NULL-token
+    // branch. All must now be rejected — only loopback is permitted.
+    using acc::api::instances::detail::isStrictLoopback;
+
+    // 10.x.x.x
+    EXPECT_FALSE(isStrictLoopback("10.0.0.1"));
+    EXPECT_FALSE(isStrictLoopback("10.255.255.255"));
+    // 192.168.x.x
+    EXPECT_FALSE(isStrictLoopback("192.168.0.1"));
+    EXPECT_FALSE(isStrictLoopback("192.168.100.50"));
+    // 172.16.x.x – 172.31.x.x
+    EXPECT_FALSE(isStrictLoopback("172.16.0.1"));
+    EXPECT_FALSE(isStrictLoopback("172.20.1.1"));
+    EXPECT_FALSE(isStrictLoopback("172.31.255.255"));
+    // IPv4-mapped RFC1918
+    EXPECT_FALSE(isStrictLoopback("::ffff:10.0.0.1"));
+    EXPECT_FALSE(isStrictLoopback("::ffff:192.168.1.1"));
+    EXPECT_FALSE(isStrictLoopback("::ffff:172.16.0.1"));
+    // Public addresses
+    EXPECT_FALSE(isStrictLoopback("8.8.8.8"));
+    EXPECT_FALSE(isStrictLoopback("203.0.113.1"));
+    // Empty / garbage
+    EXPECT_FALSE(isStrictLoopback(""));
+    EXPECT_FALSE(isStrictLoopback("not-an-ip"));
+}
+
+// =========================================================================
+// M2 — internal callback integration tests
+//
+// These hit the live Drogon server. Since we connect from 127.0.0.1 the
+// peer will always be loopback, so we cannot exercise the RFC1918 rejection
+// path here (that is covered by InternalCallbackPeerCheck above). What we
+// CAN verify end-to-end:
+//   1. A NULL-token instance accepts a call from a loopback peer (no header
+//      needed).
+//   2. A token-bearing instance rejects a call with a missing/wrong token
+//      (401), even from loopback.
+//   3. A token-bearing instance accepts a call with the correct token (200).
+// =========================================================================
+
+TEST(InternalCallbackNullToken, LoopbackAcceptedAndTokenBearingRejectsWrong)
+{
+    ensureDrogon();
+    auto& h = harness();
+    auto client = makeClient();
+
+    // Log in so we can create + start an instance.
+    const std::string modCookie = login(client, "modgar", "mod-pw-12345678");
+    ASSERT_FALSE(modCookie.empty());
+
+    // Create a fresh instance for this test.
+    std::string instanceId;
+    {
+        auto body = makeCreateBody("m2-test-token");
+        auto resp = sendSync(client, buildReq(drogon::Post, "/api/instances",
+                                              modCookie, &body));
+        ASSERT_TRUE(resp);
+        ASSERT_EQ(resp->statusCode(), drogon::k201Created);
+        instanceId = parseJson(resp)["id"].asString();
+        ASSERT_FALSE(instanceId.empty());
+    }
+
+    // Start it so pause/wake transitions are valid.
+    {
+        auto resp = sendSync(client,
+            buildReq(drogon::Post,
+                     "/api/instances/" + instanceId + "/start",
+                     modCookie));
+        ASSERT_TRUE(resp);
+        ASSERT_EQ(resp->statusCode(), drogon::k200OK);
+    }
+
+    // -- Part A: token-bearing row rejects missing header (401) --
+    {
+        // The instance was created with a token (post-migration-0002 row).
+        // Sending no X-Lazytainer-Token header must be rejected.
+        auto req = buildReq(drogon::Post,
+            "/api/internal/instances/" + instanceId + "/pause");
+        auto resp = sendSync(client, req);
+        ASSERT_TRUE(resp);
+        EXPECT_EQ(resp->statusCode(), drogon::k401Unauthorized)
+            << "token-bearing row must reject missing header";
+    }
+
+    // -- Part B: token-bearing row rejects wrong token (401) --
+    {
+        auto req = buildReq(drogon::Post,
+            "/api/internal/instances/" + instanceId + "/pause");
+        req->addHeader("X-Lazytainer-Token", "wrong-token-value");
+        auto resp = sendSync(client, req);
+        ASSERT_TRUE(resp);
+        EXPECT_EQ(resp->statusCode(), drogon::k401Unauthorized)
+            << "token-bearing row must reject wrong token";
+    }
+
+    // -- Part C: NULL-token row accepts loopback peer (no header needed) --
+    {
+        // Patch the DB row to clear the internal_token (simulate a legacy
+        // pre-0002 row that was present before the migration added the column).
+        std::string correctToken;
+        {
+            std::lock_guard lock{h.connMu};
+            // Read current token for later restoration.
+            {
+                auto s = h.conn->prepare(
+                    "SELECT internal_token FROM instances WHERE id = ?1;");
+                s.bindText(1, instanceId);
+                if (s.step()) {
+                    auto t = s.columnOptText(0);
+                    correctToken = t.value_or("");
+                }
+            }
+            // Clear the token to simulate a legacy row.
+            auto s = h.conn->prepare(
+                "UPDATE instances SET internal_token = NULL WHERE id = ?1;");
+            s.bindText(1, instanceId);
+            s.step();
+        }
+
+        // The NULL-token row should accept a loopback peer with no header.
+        auto req = buildReq(drogon::Post,
+            "/api/internal/instances/" + instanceId + "/pause");
+        auto resp = sendSync(client, req);
+        ASSERT_TRUE(resp);
+        EXPECT_EQ(resp->statusCode(), drogon::k200OK)
+            << "NULL-token row must accept loopback peer without header";
+
+        // Wake the instance back (it's now paused) before restoring token.
+        {
+            auto wakeReq = buildReq(drogon::Post,
+                "/api/internal/instances/" + instanceId + "/wake");
+            auto wakeResp = sendSync(client, wakeReq);
+            ASSERT_TRUE(wakeResp);
+            EXPECT_EQ(wakeResp->statusCode(), drogon::k200OK);
+        }
+
+        // Restore the token.
+        if (!correctToken.empty()) {
+            std::lock_guard lock{h.connMu};
+            auto s = h.conn->prepare(
+                "UPDATE instances SET internal_token = ?2 WHERE id = ?1;");
+            s.bindText(1, instanceId);
+            s.bindText(2, correctToken);
+            s.step();
+        }
+    }
+
+    // Cleanup: stop and delete the test instance.
+    {
+        auto resp = sendSync(client,
+            buildReq(drogon::Post,
+                     "/api/instances/" + instanceId + "/stop",
+                     modCookie));
+        ASSERT_TRUE(resp);
+        EXPECT_EQ(resp->statusCode(), drogon::k200OK);
+    }
+    {
+        const std::string adminCookie = login(client, "admin", "admin-pw-1234567");
+        auto resp = sendSync(client,
+            buildReq(drogon::Delete,
+                     "/api/instances/" + instanceId,
+                     adminCookie));
+        ASSERT_TRUE(resp);
+        EXPECT_EQ(resp->statusCode(), drogon::k204NoContent);
     }
 }

@@ -32,6 +32,7 @@
 
 #include <functional>
 #include <memory>
+#include <string_view>
 
 namespace drogon {
 class HttpAppFramework;
@@ -50,5 +51,17 @@ struct Dependencies {
 // its filters (so the filter name strings are resolvable).
 void registerInstanceRoutes(drogon::HttpAppFramework& app,
                             Dependencies              deps);
+
+// ---- Exposed for unit testing only -----------------------------------------
+
+namespace detail {
+
+// Returns true iff `ip` is a strict loopback address (127.x.x.x in decimal,
+// ::1, or the IPv4-mapped form ::ffff:127.x.x.x). Used by the internal
+// pause/wake callback to gate legacy NULL-token rows; RFC1918 ranges are
+// intentionally NOT accepted (M2 security fix).
+bool isStrictLoopback(std::string_view ip);
+
+}  // namespace detail
 
 }  // namespace acc::api::instances

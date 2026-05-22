@@ -102,6 +102,14 @@ std::int64_t nowMillis()
         .count();
 }
 
+// Prefer the event's real source timestamp (Docker log time). Fall back to
+// wall-clock only when it's unknown (tsMs == 0, e.g. a log line with no
+// parseable timestamp prefix) so the client never sees a 1970 epoch.
+std::int64_t resolveTs(std::int64_t tsMs)
+{
+    return tsMs != 0 ? tsMs : nowMillis();
+}
+
 // Map an event variant to a coarse "level" string. We don't have a real
 // severity in the parsed events, but a handful of variants map naturally
 // to "error" / "warn" / "info" — enough for a per-connection filter.
@@ -214,21 +222,21 @@ void LogsController::handleNewConnection(
     auto weakConn  = std::weak_ptr<drogon::WebSocketConnection>{wsConn};
     auto weakState = std::weak_ptr<ConnState>{state};
     state->subId   = state->bus->subscribe(
-        [weakConn, weakState](const log::LogEvent& ev) {
+        [weakConn, weakState](const TimedEvent& te) {
             auto s = weakState.lock();
             if (!s) return;
             if (s->closed.load(std::memory_order_acquire)) return;
 
             // Per-connection level filter.
             if (s->levelFilter.has_value()
-                && levelFor(ev) != *s->levelFilter) {
+                && levelFor(te.event) != *s->levelFilter) {
                 return;
             }
 
             auto conn = weakConn.lock();
             if (!conn || !conn->connected()) return;
             try {
-                conn->send(jsonToString(envelope(ev, nowMillis())));
+                conn->send(jsonToString(envelope(te.event, resolveTs(te.tsMs))));
             } catch (const std::exception& ex) {
                 LOG_WARN << "logs_controller: send failed: " << ex.what();
             }
@@ -238,9 +246,9 @@ void LogsController::handleNewConnection(
     const int n = deps.backfillSize > 0 ? deps.backfillSize : 0;
     if (n > 0) {
         const auto recent = state->bus->recent(n);
-        for (const auto& ev : recent) {
+        for (const auto& te : recent) {
             try {
-                wsConn->send(jsonToString(envelope(ev, nowMillis())));
+                wsConn->send(jsonToString(envelope(te.event, resolveTs(te.tsMs))));
             } catch (const std::exception& ex) {
                 LOG_WARN << "logs_controller: backfill send failed: "
                          << ex.what();
@@ -286,9 +294,9 @@ void LogsController::handleNewMessage(
         if (!state->bus) return;
         const auto cap   = static_cast<int>(state->bus->capacity());
         const auto evs   = state->bus->recent(cap);
-        for (const auto& ev : evs) {
+        for (const auto& te : evs) {
             try {
-                wsConn->send(jsonToString(envelope(ev, nowMillis())));
+                wsConn->send(jsonToString(envelope(te.event, resolveTs(te.tsMs))));
             } catch (const std::exception& ex) {
                 LOG_WARN << "logs_controller: replay send failed: "
                          << ex.what();

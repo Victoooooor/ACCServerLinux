@@ -89,7 +89,7 @@ TEST(BusRegistryTest, RemoveSilencesExistingSubscribers)
     BusRegistry r;
     auto a = r.getOrCreate("inst-1");
     int  seen = 0;
-    (void)a->subscribe([&](const LogEvent&) { ++seen; });
+    (void)a->subscribe([&](const TimedEvent&) { ++seen; });
     r.remove("inst-1");
     a->publish(chat(99));
     EXPECT_EQ(seen, 0);
@@ -107,7 +107,7 @@ TEST(BusRegistryTest, BusOutlivesRemoveForSharedPtrHolders)
     r.remove("inst-1");
 
     int seen = 0;
-    (void)a->subscribe([&](const LogEvent&) { ++seen; });
+    (void)a->subscribe([&](const TimedEvent&) { ++seen; });
     a->publish(chat(1));
     EXPECT_EQ(seen, 1);
 }

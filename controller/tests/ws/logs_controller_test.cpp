@@ -335,12 +335,13 @@ std::shared_ptr<WsClientState> dialWs(
     return state;
 }
 
-// Pump events into the bus from outside.
-void publish(const acc::log::LogEvent& ev)
+// Pump events into the bus from outside. `tsMs` is the event's source
+// timestamp (epoch millis); 0 => unknown (WS falls back to wall-clock).
+void publish(const acc::log::LogEvent& ev, std::int64_t tsMs = 0)
 {
     auto& h = harness();
     auto bus = h.busRegistry.getOrCreate(h.instanceId);
-    bus->publish(ev);
+    bus->publish(ev, tsMs);
 }
 
 }  // namespace
@@ -376,8 +377,11 @@ TEST(LogsControllerE2E, FullFlow)
     const std::string cookie = loginAndGetCookie();
     ASSERT_FALSE(cookie.empty());
 
-    // Seed two backfill events BEFORE the client connects.
-    publish(acc::log::ServerStartingEvent{42});
+    // Seed two backfill events BEFORE the client connects. Give the first a
+    // known source timestamp so we can assert it survives bus -> backfill ->
+    // envelope (the fix: events carry their real log time, not connect time).
+    constexpr std::int64_t kSeedTs = 1700000000000LL;
+    publish(acc::log::ServerStartingEvent{42}, kSeedTs);
     publish(acc::log::NrClientsOnlineEvent{3});
 
     // -------- auth + backfill --------
@@ -409,6 +413,9 @@ TEST(LogsControllerE2E, FullFlow)
         EXPECT_EQ(j1["type"].asString(), "nr_clients_online");
         EXPECT_EQ(j1["data"]["clients"].asInt(), 3);
         EXPECT_TRUE(j0.isMember("ts"));
+        // The carried source timestamp must survive to the wire (not be
+        // overwritten with connect/publish wall-clock).
+        EXPECT_EQ(j0["ts"].asInt64(), kSeedTs);
     }
 
     // -------- live forward: publish after connect, expect a message --------

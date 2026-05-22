@@ -174,7 +174,9 @@ TEST(LogTailerTest, EmitsParsedEventsToBus)
     auto bus = registry.getOrCreate("inst-A");
     ASSERT_TRUE(waitFor([&]() { return bus->bufferedCount() >= 3u; }));
 
-    const auto events = bus->recent(10);
+    const auto timed_ = bus->recent(10);
+    std::vector<acc::log::LogEvent> events;
+    for (const auto& te_ : timed_) events.push_back(te_.event);
     ASSERT_GE(events.size(), 3u);
     EXPECT_TRUE(std::holds_alternative<acc::log::ServerStartingEvent>(events[0]));
     EXPECT_TRUE(std::holds_alternative<acc::log::NrClientsOnlineEvent>(events[1]));
@@ -205,7 +207,9 @@ TEST(LogTailerTest, EmitsAcrossMultiplePolls)
     auto bus = registry.getOrCreate("inst-S");
     ASSERT_TRUE(waitFor([&]() { return bus->bufferedCount() >= 3u; }));
 
-    const auto events = bus->recent(5);
+    const auto timed_ = bus->recent(5);
+    std::vector<acc::log::LogEvent> events;
+    for (const auto& te_ : timed_) events.push_back(te_.event);
     ASSERT_GE(events.size(), 3u);
     EXPECT_EQ(std::get<acc::log::ServerStartingEvent>(events[0]).version, 9);
     EXPECT_EQ(std::get<acc::log::NrClientsOnlineEvent>(events[1]).clients, 1);
@@ -234,7 +238,9 @@ TEST(LogTailerTest, RetriesAfterFetchThrows)
     auto bus = registry.getOrCreate("inst-R");
     ASSERT_TRUE(waitFor([&]() { return bus->bufferedCount() >= 2u; }));
 
-    const auto events = bus->recent(5);
+    const auto timed_ = bus->recent(5);
+    std::vector<acc::log::LogEvent> events;
+    for (const auto& te_ : timed_) events.push_back(te_.event);
     ASSERT_GE(events.size(), 2u);
     EXPECT_TRUE(std::holds_alternative<acc::log::ServerStartingEvent>(events[0]));
     EXPECT_TRUE(std::holds_alternative<acc::log::NrClientsOnlineEvent>(events[1]));
@@ -272,7 +278,9 @@ TEST(LogTailerTest, DedupesOverlappingTimestampedLines)
     EXPECT_EQ(bus->bufferedCount(), 3u)
         << "the overlapping :02 line must not be published twice";
 
-    const auto events = bus->recent(10);
+    const auto timed_ = bus->recent(10);
+    std::vector<acc::log::LogEvent> events;
+    for (const auto& te_ : timed_) events.push_back(te_.event);
     ASSERT_EQ(events.size(), 3u);
     EXPECT_TRUE(std::holds_alternative<acc::log::ServerStartingEvent>(events[0]));
     EXPECT_TRUE(std::holds_alternative<acc::log::NrClientsOnlineEvent>(events[1]));

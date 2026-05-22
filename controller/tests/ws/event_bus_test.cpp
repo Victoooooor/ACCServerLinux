@@ -42,6 +42,10 @@ int seqOf(const LogEvent& ev)
     return std::stoi(c.driverName.substr(dash + 1));
 }
 
+// Overload so subscribe handlers + recent() (which now carry TimedEvent) read
+// the same way — the bus pairs each event with its source timestamp.
+int seqOf(const TimedEvent& te) { return seqOf(te.event); }
+
 }  // namespace
 
 // ---------- publish / subscribe basics -----------------------------------
@@ -58,7 +62,7 @@ TEST(EventBusTest, SingleSubscriberReceivesEvent)
 {
     InstanceEventBus       bus{16};
     std::vector<int>       got;
-    const auto id = bus.subscribe([&](const LogEvent& ev) {
+    const auto id = bus.subscribe([&](const TimedEvent& ev) {
         got.push_back(seqOf(ev));
     });
     EXPECT_GT(id, 0u);
@@ -73,9 +77,9 @@ TEST(EventBusTest, MultipleSubscribersAllReceiveSameEvent)
     std::vector<int>       gotA;
     std::vector<int>       gotB;
     std::vector<int>       gotC;
-    bus.subscribe([&](const LogEvent& ev) { gotA.push_back(seqOf(ev)); });
-    bus.subscribe([&](const LogEvent& ev) { gotB.push_back(seqOf(ev)); });
-    bus.subscribe([&](const LogEvent& ev) { gotC.push_back(seqOf(ev)); });
+    bus.subscribe([&](const TimedEvent& ev) { gotA.push_back(seqOf(ev)); });
+    bus.subscribe([&](const TimedEvent& ev) { gotB.push_back(seqOf(ev)); });
+    bus.subscribe([&](const TimedEvent& ev) { gotC.push_back(seqOf(ev)); });
     bus.publish(chat(7));
     EXPECT_EQ(gotA, std::vector<int>{7});
     EXPECT_EQ(gotB, std::vector<int>{7});
@@ -87,7 +91,7 @@ TEST(EventBusTest, UnsubscribeStopsReceiving)
 {
     InstanceEventBus       bus{16};
     std::vector<int>       got;
-    const auto id = bus.subscribe([&](const LogEvent& ev) {
+    const auto id = bus.subscribe([&](const TimedEvent& ev) {
         got.push_back(seqOf(ev));
     });
     bus.publish(chat(1));
@@ -186,10 +190,10 @@ TEST(EventBusTest, ThrowingSubscriberDoesNotBreakOthers)
 {
     InstanceEventBus bus{8};
     std::vector<int> good;
-    bus.subscribe([](const LogEvent&) {
+    bus.subscribe([](const TimedEvent&) {
         throw std::runtime_error("subscriber boom");
     });
-    bus.subscribe([&](const LogEvent& ev) { good.push_back(seqOf(ev)); });
+    bus.subscribe([&](const TimedEvent& ev) { good.push_back(seqOf(ev)); });
 
     bus.publish(chat(1));
     bus.publish(chat(2));
@@ -208,12 +212,12 @@ TEST(EventBusTest, SlowSubscriberDoesNotBlockPublishesPastIt)
     InstanceEventBus      bus{8};
     std::atomic<int>      slowSeen{0};
     std::atomic<int>      fastSeen{0};
-    bus.subscribe([&](const LogEvent&) {
+    bus.subscribe([&](const TimedEvent&) {
         // Simulate slow processing.
         std::this_thread::sleep_for(std::chrono::milliseconds{5});
         ++slowSeen;
     });
-    bus.subscribe([&](const LogEvent&) { ++fastSeen; });
+    bus.subscribe([&](const TimedEvent&) { ++fastSeen; });
 
     for (int i = 1; i <= 4; ++i) bus.publish(chat(i));
     EXPECT_EQ(slowSeen.load(), 4);
@@ -226,7 +230,7 @@ TEST(EventBusTest, ClearResetsBufferAndSubscribers)
 {
     InstanceEventBus bus{8};
     bus.publish(chat(1));
-    bus.subscribe([](const LogEvent&) {});
+    bus.subscribe([](const TimedEvent&) {});
     EXPECT_EQ(bus.bufferedCount(), 1u);
     EXPECT_EQ(bus.subscriberCount(), 1u);
     bus.clear();
@@ -255,7 +259,7 @@ TEST(EventBusTest, ConcurrentPublishersAreSerialised)
     constexpr int    kPerThread      = 200;
     InstanceEventBus bus{kThreads * kPerThread + 16};
     std::atomic<int> seen{0};
-    bus.subscribe([&](const LogEvent&) { ++seen; });
+    bus.subscribe([&](const TimedEvent&) { ++seen; });
 
     std::vector<std::thread> threads;
     threads.reserve(kThreads);

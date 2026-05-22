@@ -20,7 +20,7 @@ InstanceEventBus::InstanceEventBus(std::size_t capacity)
     ring_.reserve(capacity_);
 }
 
-std::uint64_t InstanceEventBus::publish(log::LogEvent event)
+std::uint64_t InstanceEventBus::publish(log::LogEvent event, std::int64_t tsMs)
 {
     // Keep one copy for dispatch; the original moves into the ring under
     // the lock. Two reasons we don't dispatch the ring's reference:
@@ -31,7 +31,7 @@ std::uint64_t InstanceEventBus::publish(log::LogEvent event)
     // LogEvent is a std::variant of cheap POD-ish payloads so the copy is
     // a few words at most — well under the cost of the syscalls we're
     // about to do.
-    log::LogEvent forDispatch = event;
+    const TimedEvent forDispatch{event, tsMs};
 
     std::vector<EventHandler> snapshot;
     std::uint64_t             id = 0;
@@ -40,9 +40,9 @@ std::uint64_t InstanceEventBus::publish(log::LogEvent event)
 
         // Ring insert: grow until capacity_, then overwrite oldest.
         if (ring_.size() < capacity_) {
-            ring_.push_back(std::move(event));
+            ring_.push_back(TimedEvent{std::move(event), tsMs});
         } else {
-            ring_[head_] = std::move(event);
+            ring_[head_] = TimedEvent{std::move(event), tsMs};
         }
         head_ = (head_ + 1) % capacity_;
         id    = ++totalPublished_;
@@ -93,7 +93,7 @@ std::size_t InstanceEventBus::physIndex(std::size_t logicalFromOldest) const noe
     return (head_ + logicalFromOldest) % capacity_;
 }
 
-std::vector<log::LogEvent> InstanceEventBus::recent(int n) const
+std::vector<TimedEvent> InstanceEventBus::recent(int n) const
 {
     if (n <= 0) return {};
 
@@ -102,7 +102,7 @@ std::vector<log::LogEvent> InstanceEventBus::recent(int n) const
     const std::size_t take  = std::min<std::size_t>(avail,
                                                     static_cast<std::size_t>(n));
 
-    std::vector<log::LogEvent> out;
+    std::vector<TimedEvent> out;
     out.reserve(take);
 
     // We want the last `take` events in chronological order. The newest

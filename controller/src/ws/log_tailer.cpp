@@ -295,7 +295,15 @@ drogon::Task<void> LogTailer::start(std::string instanceId,
                 }
 
                 if (auto ev = parser_.parseLine(content)) {
-                    bus->publish(std::move(*ev));
+                    // Carry the line's real Docker timestamp (epoch millis) so
+                    // the UI shows the log's true time on live + backfill. 0
+                    // when the line had no parseable ts (WS falls back to now).
+                    const std::int64_t tsMs =
+                        ts ? std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 ts->time_since_epoch())
+                                 .count()
+                           : 0;
+                    bus->publish(std::move(*ev), tsMs);
                 }
             }
             ok = true;

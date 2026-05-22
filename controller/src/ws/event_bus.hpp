@@ -53,10 +53,22 @@ namespace acc::ws {
 // connection state — no risk of dangling captures.
 using SubscriptionId = std::uint64_t;
 
+// A parsed event paired with its source timestamp. `tsMs` is the event's
+// real time in unix epoch milliseconds — the timestamp Docker stamped on the
+// log line (from `logs?timestamps=1`), NOT the moment we published or a
+// client connected. Carrying it through the bus is what lets the UI show a
+// log line's true time on both live delivery and backfill/replay (otherwise
+// re-streaming a backlog after a controller restart re-stamps old lines as
+// "now"). `tsMs == 0` means "unknown" — the WS layer falls back to wall-clock.
+struct TimedEvent {
+    log::LogEvent event;
+    std::int64_t  tsMs{0};
+};
+
 // Subscriber callback. Invoked under the bus mutex on the publisher's
 // thread; must be cheap. The handler is allowed to throw — we catch and
 // log to keep publish() side-effect-only.
-using EventHandler = std::function<void(const log::LogEvent&)>;
+using EventHandler = std::function<void(const TimedEvent&)>;
 
 class InstanceEventBus {
 public:
@@ -74,11 +86,12 @@ public:
 
     ~InstanceEventBus() = default;
 
-    // Append `event` to the ring buffer (dropping the oldest if full) and
-    // invoke every subscriber's handler with the event. Returns the total
-    // count of events ever published (which doubles as a monotonically
-    // increasing event id callers can persist if they want replay-since).
-    std::uint64_t publish(log::LogEvent event);
+    // Append `event` (with its source timestamp `tsMs`, unix epoch millis;
+    // 0 == unknown) to the ring buffer (dropping the oldest if full) and
+    // invoke every subscriber's handler. Returns the total count of events
+    // ever published (which doubles as a monotonically increasing event id
+    // callers can persist if they want replay-since).
+    std::uint64_t publish(log::LogEvent event, std::int64_t tsMs = 0);
 
     // Register a subscriber. Returns a token the caller passes to
     // unsubscribe() later. Token is unique across the lifetime of this
@@ -92,7 +105,7 @@ public:
     // Return up to `n` most recent events in chronological order (oldest
     // first). If fewer than `n` events have been published, returns all
     // of them. Negative `n` is treated as 0.
-    [[nodiscard]] std::vector<log::LogEvent> recent(int n) const;
+    [[nodiscard]] std::vector<TimedEvent> recent(int n) const;
 
     // Signals every subscriber that the bus is going away (e.g. on
     // remove()) by calling handlers with each remaining recent event a
@@ -115,7 +128,7 @@ private:
 
     mutable std::mutex                            mu_;
     const std::size_t                             capacity_;
-    std::vector<log::LogEvent>                    ring_;          // fixed-size; reserved upfront
+    std::vector<TimedEvent>                       ring_;          // fixed-size; reserved upfront
     std::size_t                                   head_{0};       // next write slot
     std::uint64_t                                 totalPublished_{0};
     SubscriptionId                                nextId_{1};

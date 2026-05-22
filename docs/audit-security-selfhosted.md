@@ -196,9 +196,11 @@ The original H4 issue (second C1-path via the sidecar) no longer exists.
 - **M3 — Missing container hardening + doc drift.** Neither socket-proxy nor
   controller sets `cap_drop: ALL` (both need zero caps). The proxy is not
   `read_only` — and `docker/README.md` **falsely states** it runs
-  `read_only: true` with a tmpfs. **Fix:** add `cap_drop: [ALL]` to both; make
-  the proxy `read_only: true` with `tmpfs: /usr/local/etc/haproxy` (or a
-  writable overlay only there); correct the README.
+  `read_only: true` with a tmpfs. **Applied:** `cap_drop: [ALL]` +
+  `no-new-privileges` on both services. The proxy is left writable: making it
+  `read_only` with a tmpfs over `/usr/local/etc/haproxy` masks the in-image
+  `haproxy.cfg.template` (a tmpfs starts empty) → crash-loop (caught in e2e).
+  README corrected to state it is not read_only and why.
 - **M4 — Supply chain.** `wget`/`gnupg`/`cabextract` remain in the
   acc-server-wine runtime image (no multi-stage) = ready-made post-exploit
   tooling; base images (`debian:12*`, `node:20-alpine`) and lazytainer

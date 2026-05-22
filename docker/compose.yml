@@ -79,15 +79,14 @@ services:
     # finding C1 at the root: host-net game containers no longer have any
     # path to 127.0.0.1:2375 (which no longer exists).
     #
-    # read_only: tecnativa/docker-socket-proxy's entrypoint regenerates
-    # /usr/local/etc/haproxy/haproxy.cfg from env vars at boot via `sed` against
-    # an in-image template.  We overlay that one directory with a tmpfs so the
-    # write succeeds while the rest of the rootfs stays read-only.  The tmpfs is
-    # populated at container startup from the image layer before `sed` runs, so
-    # the template is present in memory.
-    read_only: true
-    tmpfs:
-      - /usr/local/etc/haproxy:mode=0755
+    # NOTE: read_only is intentionally NOT set. tecnativa/docker-socket-proxy's
+    # entrypoint regenerates /usr/local/etc/haproxy/haproxy.cfg at boot via `sed`
+    # against haproxy.cfg.template IN THAT SAME DIRECTORY. A read-only rootfs
+    # blocks the write, and a tmpfs over /usr/local/etc/haproxy MASKS the in-image
+    # template (tmpfs mounts start empty — they don't inherit the underlying image
+    # dir), so `sed` fails ("template: No such file") and the proxy crash-loops.
+    # cap_drop:ALL + no-new-privileges still apply; the only writable surface is
+    # the container's own haproxy.cfg.
     cap_drop:
       - ALL
     security_opt:

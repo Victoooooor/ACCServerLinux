@@ -74,9 +74,10 @@ A non-technical user only needs:
 * **`no-new-privileges`** is set on both services. Both services drop all Linux
   capabilities (`cap_drop: ALL`); neither needs any cap (controller listens on
   port 8080 > 1024; proxy communicates over a unix socket and listens on 2375).
-  The socket-proxy runs `read_only: true`; its entrypoint's only write target
-  (`/usr/local/etc/haproxy`) is overlaid with a `tmpfs` so `haproxy.cfg` can be
-  regenerated at startup while the rest of the rootfs stays immutable.
+  The socket-proxy is **not** `read_only`: its entrypoint regenerates
+  `haproxy.cfg` from a template in `/usr/local/etc/haproxy`, so a read-only
+  rootfs — or a tmpfs over that dir, which masks the template — makes it
+  crash-loop. Its only writable surface is its own `haproxy.cfg`.
 * **Disk exhaustion guard (M1).** The controller sets
   `HostConfig.LogConfig { "Type": "json-file", "Config": { "max-size": "10m",
   "max-file": "3" } }` on every spawned container (ACC instance and

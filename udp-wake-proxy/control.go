@@ -21,8 +21,17 @@ type Control struct {
 }
 
 func NewControl(wakeURL, pauseURL, token string, debounce, idle time.Duration) *Control {
+	// Initial belief: the instance is RUNNING. The controller starts ACC
+	// instances in the running state (create -> start -> docker running), so
+	// the proxy's job from boot is to PAUSE it once idle, not to wake it. If
+	// we started with paused=true (the old lazytainer "starts asleep" model),
+	// the idle loop's `!c.paused` guard would never fire for an instance that
+	// never receives a packet — it would run forever. We also seed lastInbound
+	// to now so the idle countdown starts at boot rather than at the zero time
+	// (which would pause on the first tick).
 	return &Control{wakeURL: wakeURL, pauseURL: pauseURL, token: token,
-		debounce: debounce, idle: idle, paused: true, quit: make(chan struct{})}
+		debounce: debounce, idle: idle, paused: false,
+		lastInbound: time.Now(), quit: make(chan struct{})}
 }
 
 func (c *Control) post(url string) {

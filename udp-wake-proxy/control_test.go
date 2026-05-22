@@ -31,7 +31,20 @@ func TestControlWakeDebounceAndPause(t *testing.T) {
 	c.Start()
 	defer c.Stop()
 
-	// burst of inbound: wake fires once (debounced)
+	// Instance boots RUNNING. With no inbound traffic, the idle loop must pause
+	// it once after the idle window — this is the regression: an idle-from-birth
+	// instance must still get paused (old paused=true init never fired).
+	time.Sleep(220 * time.Millisecond)
+	if atomic.LoadInt32(&pause) != 1 {
+		t.Fatalf("pause=%d want 1 (idle-from-boot must pause)", atomic.LoadInt32(&pause))
+	}
+	// While running (before that pause) a burst should NOT have woken anything —
+	// the instance was already running. Confirm no spurious wake yet.
+	if atomic.LoadInt32(&wake) != 0 {
+		t.Fatalf("wake=%d want 0 before any pause", atomic.LoadInt32(&wake))
+	}
+
+	// Now that it's paused, a burst of inbound wakes once (debounced).
 	for i := 0; i < 10; i++ {
 		c.OnInbound()
 	}
@@ -40,12 +53,12 @@ func TestControlWakeDebounceAndPause(t *testing.T) {
 		t.Fatalf("wake=%d want 1", atomic.LoadInt32(&wake))
 	}
 
-	// go quiet past idle: pause fires once
-	time.Sleep(200 * time.Millisecond)
-	if atomic.LoadInt32(&pause) != 1 {
-		t.Fatalf("pause=%d want 1", atomic.LoadInt32(&pause))
+	// Go quiet again past idle: pause fires a second time.
+	time.Sleep(220 * time.Millisecond)
+	if atomic.LoadInt32(&pause) != 2 {
+		t.Fatalf("pause=%d want 2", atomic.LoadInt32(&pause))
 	}
-	if atomic.LoadInt32(&tokenOK) < 2 {
+	if atomic.LoadInt32(&tokenOK) < 3 {
 		t.Fatal("token header missing")
 	}
 }

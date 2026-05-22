@@ -124,7 +124,7 @@ acc::docker::ContainerCreateSpec SidecarManager::buildSpec(
     //
     // Port bindings: host 0.0.0.0:<port> -> container <port>/<proto>.
     // Empty hostIp = bind on all interfaces (0.0.0.0).
-    spec.networkMode = "acc-instances";
+    spec.networkMode = cfg.network;
     {
         acc::docker::ContainerPort udpKey{cfg.udpPort, "udp"};
         acc::docker::ContainerPort tcpKey{cfg.tcpPort, "tcp"};

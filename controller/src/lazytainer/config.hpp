@@ -92,6 +92,14 @@ struct SidecarConfig {
     // header).
     std::string callbackToken;
 
+    // Docker bridge network the wake-proxy and its paired ACC instance
+    // share. The proxy resolves acc-instance-<id> via Docker DNS on this
+    // network; both containers MUST join the same bridge or the DNS
+    // lookup fails and wake-on-packet breaks. Defaults to "acc-instances"
+    // (the value created by the compose stack) and is overridden from
+    // CONTROLLER_INSTANCE_NETWORK via ServiceDeps::instanceNetwork.
+    std::string network{"acc-instances"};
+
     // How often lazytainer samples the packet counters. This is the
     // upper bound on wake-from-paused latency: a driver's join packet
     // hits eno2, but the unpause() doesn't fire until the next poll.

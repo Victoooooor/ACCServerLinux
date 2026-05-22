@@ -1152,3 +1152,19 @@ TEST_F(InstanceServiceTest, CreatePassesInstanceNetworkToDockerSpec)
     ASSERT_TRUE(spec.networkMode.has_value());
     EXPECT_EQ(*spec.networkMode, "my-custom-net");
 }
+
+// ServiceDeps.instanceNetwork must also flow into the SidecarConfig so the
+// wake-proxy joins the same Docker bridge as the ACC instance. Without this
+// the proxy's DNS lookup of acc-instance-<id> resolves to nothing and
+// wake-on-packet silently breaks when the operator uses a non-default network.
+TEST_F(InstanceServiceTest, CreatePassesInstanceNetworkToSidecarConfig)
+{
+    deps_.instanceNetwork = "custom-bridge-99";
+    service_ = std::make_unique<InstanceService>(deps_);
+
+    drogon::sync_wait(service_->create(makeRequest("sidecar-net-test"), ownerId_));
+
+    ASSERT_TRUE(fake_sidecar_->lastSpawnCfg.has_value());
+    EXPECT_EQ(fake_sidecar_->lastSpawnCfg->network, "custom-bridge-99")
+        << "sidecar must join the same network as its paired ACC instance";
+}

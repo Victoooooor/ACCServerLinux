@@ -154,15 +154,34 @@ TEST(SidecarBuildSpecTest, EmitsExactlyOneLabel)
 // Capabilities + network mode  (H4 security hardening)
 // =========================================================================
 
-TEST(SidecarBuildSpecTest, NetworkModeIsAccInstances)
+TEST(SidecarBuildSpecTest, NetworkModeDefaultIsAccInstances)
 {
-    // Wake-proxy joins the acc-instances bridge (not host-net).
+    // With an unmodified SidecarConfig the proxy must join the default
+    // "acc-instances" bridge so an out-of-the-box stack works without any
+    // env-var tuning.
     auto client = makeUnusedClient();
     SidecarManager m{client, "img:test"};
 
     auto spec = m.buildSpec(makeBaseCfg());
     ASSERT_TRUE(spec.networkMode.has_value());
     EXPECT_EQ(*spec.networkMode, "acc-instances");
+}
+
+TEST(SidecarBuildSpecTest, NetworkModeFollowsCfgNetwork)
+{
+    // When an operator overrides CONTROLLER_INSTANCE_NETWORK the sidecar
+    // MUST join the same bridge as the instance; a mismatch breaks Docker
+    // DNS resolution (acc-instance-<id> is only visible on the shared bridge).
+    auto client = makeUnusedClient();
+    SidecarManager m{client, "img:test"};
+
+    auto cfg = makeBaseCfg();
+    cfg.network = "my-game-net";
+
+    auto spec = m.buildSpec(cfg);
+    ASSERT_TRUE(spec.networkMode.has_value());
+    EXPECT_EQ(*spec.networkMode, "my-game-net")
+        << "sidecar must join the same bridge as its paired instance";
 }
 
 // H4: capDrop must contain "ALL" to discard every default Linux capability.

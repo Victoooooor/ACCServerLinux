@@ -493,6 +493,7 @@ drogon::Task<InstanceDetail> InstanceService::create(
             scfg.tcpPort           = tcpPort;
             scfg.targetContainerId = containerId;
             scfg.netInterface      = deps_.hostNetInterface;
+            scfg.network           = deps_.instanceNetwork;
             if (!deps_.controllerInternalUrl.empty()) {
                 // Loopback callback path — sidecar POSTs us instead of
                 // touching Docker directly. Keeps the DB authoritative.

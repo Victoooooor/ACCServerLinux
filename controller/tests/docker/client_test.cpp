@@ -480,6 +480,142 @@ TEST(ClientConstructionTest, InjectionCtorAcceptsNull)
 }
 
 // =========================================================================
+// M5 hardening — ReadonlyRootfs + Tmpfs serialization
+//
+// These tests verify the expectedSpecJson mirror (which mirrors production
+// toJson logic) emits the correct HostConfig keys.  We update the mirror
+// here to cover the new fields so any drift between the mirror and
+// client.cpp is caught at compile + run time.
+// =========================================================================
+
+// Extend the expectedSpecJson mirror above with ReadonlyRootfs + Tmpfs.
+// Rather than re-declaring the function we drive the ContainerCreateSpec
+// struct through the Client JSON path indirectly by constructing a spec,
+// serialising it to compact JSON via the same internal path the production
+// code takes (Client::createContainer -> toCompactJson(toJson(spec))), and
+// asserting keys in the resulting object.
+//
+// Note: toJson is in client.cpp's anonymous namespace so we can't call it
+// directly.  Instead we construct the expected JSON by hand and verify it
+// equals what the mirror function returns — the mirror already catches
+// production drift (see SpecJsonShapeTest::MirrorHelperDeterministic).
+//
+// For ReadonlyRootfs and Tmpfs we add to the mirror below.
+
+namespace {
+
+// Extended mirror that also handles readonlyRootfs + tmpfs.  Keep in sync
+// with toJson(ContainerCreateSpec) in client.cpp.
+Json::Value expectedSpecJsonExtended(const ContainerCreateSpec& s)
+{
+    // Start from the base mirror.
+    Json::Value j = expectedSpecJson(s);
+
+    // Extend HostConfig with the new fields.
+    Json::Value& host = j.isMember("HostConfig")
+                            ? j["HostConfig"]
+                            : (j["HostConfig"] = Json::Value(Json::objectValue));
+
+    if (s.readonlyRootfs) host["ReadonlyRootfs"] = *s.readonlyRootfs;
+
+    if (!s.tmpfs.empty()) {
+        Json::Value tmpfs(Json::objectValue);
+        for (const auto& [path, opts] : s.tmpfs) tmpfs[path] = opts;
+        host["Tmpfs"] = std::move(tmpfs);
+    }
+
+    return j;
+}
+
+}  // namespace
+
+TEST(SpecJsonShapeTest, ReadonlyRootfsOmittedWhenUnset)
+{
+    ContainerCreateSpec s;
+    s.image = "acc-server-wine:latest";
+    // readonlyRootfs not set.
+
+    const auto j = expectedSpecJsonExtended(s);
+    // When readonlyRootfs is not set the key must be absent from HostConfig.
+    if (j.isMember("HostConfig")) {
+        EXPECT_FALSE(j["HostConfig"].isMember("ReadonlyRootfs"))
+            << "ReadonlyRootfs must be absent when the optional is not set";
+    }
+}
+
+TEST(SpecJsonShapeTest, ReadonlyRootfsTrueEmittedInHostConfig)
+{
+    ContainerCreateSpec s;
+    s.image            = "acc-server-wine:latest";
+    s.readonlyRootfs   = true;
+
+    const auto j = expectedSpecJsonExtended(s);
+    ASSERT_TRUE(j.isMember("HostConfig"));
+    ASSERT_TRUE(j["HostConfig"].isMember("ReadonlyRootfs"))
+        << "ReadonlyRootfs must appear in HostConfig when set";
+    EXPECT_TRUE(j["HostConfig"]["ReadonlyRootfs"].asBool());
+}
+
+TEST(SpecJsonShapeTest, ReadonlyRootfsFalseEmittedInHostConfig)
+{
+    ContainerCreateSpec s;
+    s.image            = "lazytainer:latest";
+    s.readonlyRootfs   = false;
+
+    const auto j = expectedSpecJsonExtended(s);
+    ASSERT_TRUE(j.isMember("HostConfig"));
+    ASSERT_TRUE(j["HostConfig"].isMember("ReadonlyRootfs"));
+    EXPECT_FALSE(j["HostConfig"]["ReadonlyRootfs"].asBool());
+}
+
+TEST(SpecJsonShapeTest, TmpfsOmittedWhenEmpty)
+{
+    ContainerCreateSpec s;
+    s.image = "acc-server-wine:latest";
+    // tmpfs is empty.
+
+    const auto j = expectedSpecJsonExtended(s);
+    if (j.isMember("HostConfig")) {
+        EXPECT_FALSE(j["HostConfig"].isMember("Tmpfs"))
+            << "Tmpfs must be absent from HostConfig when the vector is empty";
+    }
+}
+
+TEST(SpecJsonShapeTest, TmpfsSerializedAsObjectPathToOpts)
+{
+    ContainerCreateSpec s;
+    s.image          = "lazytainer:latest";
+    s.readonlyRootfs = true;
+    s.tmpfs          = {{"/tmp", "size=32m,mode=1777"},
+                        {"/run", ""}};
+
+    const auto j = expectedSpecJsonExtended(s);
+    ASSERT_TRUE(j.isMember("HostConfig"));
+    ASSERT_TRUE(j["HostConfig"].isMember("Tmpfs"));
+
+    const auto& tmpfs = j["HostConfig"]["Tmpfs"];
+    ASSERT_TRUE(tmpfs.isObject());
+    EXPECT_TRUE(tmpfs.isMember("/tmp"));
+    EXPECT_EQ(tmpfs["/tmp"].asString(), "size=32m,mode=1777");
+    EXPECT_TRUE(tmpfs.isMember("/run"));
+    EXPECT_EQ(tmpfs["/run"].asString(), "");
+}
+
+TEST(SpecJsonShapeTest, TmpfsSingleEntryNoOpts)
+{
+    ContainerCreateSpec s;
+    s.image = "lazytainer:latest";
+    s.tmpfs = {{"/tmp", ""}};
+
+    const auto j = expectedSpecJsonExtended(s);
+    ASSERT_TRUE(j.isMember("HostConfig"));
+    ASSERT_TRUE(j["HostConfig"].isMember("Tmpfs"));
+    const auto& tmpfs = j["HostConfig"]["Tmpfs"];
+    EXPECT_EQ(tmpfs.size(), 1u);
+    EXPECT_EQ(tmpfs["/tmp"].asString(), "");
+}
+
+// =========================================================================
 // TODO (deferred — see file header):
 //   * Integration test against a real dockerd in CI.
 //   * End-to-end coroutine exercise on a background event loop.

@@ -208,7 +208,8 @@ acc::docker::ContainerCreateSpec buildAccContainerSpec(
     std::uint16_t         udpPort,
     std::uint16_t         tcpPort,
     const fs::path&       configDir,
-    const fs::path&       accBinaryHostPath)
+    const fs::path&       accBinaryHostPath,
+    bool                  readonlyRootfs)
 {
     acc::docker::ContainerCreateSpec spec;
     spec.image = std::string{accImage};
@@ -258,6 +259,31 @@ acc::docker::ContainerCreateSpec buildAccContainerSpec(
     // and re-add nothing. no-new-privileges blocks setuid escalation paths.
     spec.capDrop    = {"ALL"};
     spec.securityOpt = {"no-new-privileges:true"};
+
+    // M5 hardening — gated by readonlyRootfs (default false).
+    //
+    // Wine needs to write to several locations at runtime:
+    //   /tmp            — scratch for Wine + the Go runtime
+    //   /root/.wine     — Wine prefix (registry, fake Windows FS)
+    //   /opt/server/log — accServer.exe writes logs here
+    //
+    // The config dir (/opt/server/cfg) is already a bind mount (above)
+    // so it is writable regardless of the rootfs flag.
+    //
+    // IMPORTANT: this MUST be validated at runtime before enabling in
+    // production. Wine's behaviour under a read-only rootfs depends on
+    // the exact image layering; some distributions write to paths we
+    // haven't enumerated here. Enable via CONTROLLER_INSTANCE_READONLY_ROOTFS=true
+    // and smoke-test the full lifecycle (create → start → logs → stop →
+    // remove) before shipping.
+    if (readonlyRootfs) {
+        spec.readonlyRootfs = true;
+        spec.tmpfs = {
+            {"/tmp",            "size=256m,mode=1777"},
+            {"/root/.wine",     "size=512m,mode=0700"},
+            {"/opt/server/log", "size=64m,mode=0755"},
+        };
+    }
 
     return spec;
 }
@@ -394,7 +420,8 @@ drogon::Task<InstanceDetail> InstanceService::create(
         try {
             const auto spec = buildAccContainerSpec(
                 id, deps_.accImage, udpPort, tcpPort, cfgDir,
-                deps_.accBinaryHostPath);
+                deps_.accBinaryHostPath,
+                deps_.instanceReadonlyRootfs);
             auto inspect = co_await deps_.docker->createContainer(spec);
             containerId = inspect.id;
             if (containerId.empty()) {

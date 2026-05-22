@@ -144,6 +144,18 @@ struct ContainerCreateSpec {
     // AutoRemove == --rm
     std::optional<bool>                         autoRemove;
 
+    // ReadonlyRootfs == --read-only. When true, the container's root filesystem
+    // is mounted read-only. Writable paths must be supplied via `tmpfs` (or
+    // named volume Mounts) or the container will fail to start if it needs to
+    // write outside the Mounts list.
+    std::optional<bool>                         readonlyRootfs;
+
+    // Tmpfs mounts: path -> options string (e.g. "" or "size=64m,mode=1777").
+    // Rendered as HostConfig.Tmpfs: {"<path>": "<opts>", ...}.
+    // Ignored if empty. Typically used together with readonlyRootfs=true to
+    // carve out writable scratch space for /tmp, /run, etc.
+    std::vector<std::pair<std::string, std::string>> tmpfs;
+
     friend bool operator==(const ContainerCreateSpec&,
                            const ContainerCreateSpec&) = default;
 };

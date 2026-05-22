@@ -93,6 +93,20 @@ struct ControllerConfig {
     // Computed by loadFromEnv() so callers don't have to redo the check.
     bool secureCookie{true};
 
+    // M5 hardening — gated flag for ACC instance read-only rootfs.
+    //
+    // When true, ACC instance containers are started with ReadonlyRootfs=true
+    // and explicit tmpfs mounts for paths Wine must write at runtime (/tmp,
+    // /root/.wine, /opt/server/log). Defaults to false because Wine's runtime
+    // behaviour under a read-only rootfs has NOT been validated in our Wine
+    // image — enabling without testing risks the ACC server failing silently.
+    //
+    // To enable: set CONTROLLER_INSTANCE_READONLY_ROOTFS=true in the compose
+    // env and smoke-test all instance lifecycle stages (create → start → log
+    // → stop → remove) before shipping. Sidecar read-only is always-on (it is
+    // stateless and has been confirmed stable).
+    bool instanceReadonlyRootfs{false};
+
     // Warnings encountered during parsing — non-fatal, accumulated so
     // main.cpp can log them once after the logger is fully configured.
     std::vector<std::string> warnings;

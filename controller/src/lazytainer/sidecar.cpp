@@ -189,6 +189,14 @@ acc::docker::ContainerCreateSpec SidecarManager::buildSpec(
     spec.restartPolicy =
         acc::docker::RestartPolicy{"unless-stopped", /*maximumRetryCount=*/0};
 
+    // M5 hardening: lazytainer is stateless — it persists nothing to disk
+    // and carries no mutable configuration on the rootfs. Lock the rootfs
+    // read-only unconditionally. The only writable path the upstream Go
+    // binary may need is /tmp (scratch for Go runtime + haproxy-style
+    // temporary files, if any). A small tmpfs there is sufficient.
+    spec.readonlyRootfs = true;
+    spec.tmpfs = {{"/tmp", "size=32m,mode=1777"}};
+
     return spec;
 }
 

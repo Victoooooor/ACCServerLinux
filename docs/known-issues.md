@@ -1,57 +1,27 @@
 # Known Issues
 
-## ✅ RESOLVED — Lazytainer auto-pause under `--network=host`
+## ✅ SUPERSEDED — Lazytainer auto-pause under `--network=host`
 
-**Symptom.** Sidecar `lazytainer-<uuid>` is in restart loop with:
-```
-panic: runtime error: index out of range [0] with length 0
-goroutine 1 [running]:
-main.configureFromLabels()
-	github.com/lazytainer/lazytainer.go:60
-```
+> **This issue and its workaround are fully superseded.** The lazytainer
+> sidecar and `lazytainer-fork/` have been deleted. ACC instances now run on
+> the `acc-instances` bridge (not host-net); the `udp-wake-proxy` sidecar
+> replaces lazytainer — it is a UDP NAT relay that does not need `--network=host`
+> or pcap. See `docs/design-instance-bridge-wake-proxy.md` for rationale.
 
-ACC instance container keeps running indefinitely; no idle-pause ever
-fires.
+**Original symptom (historical).** Sidecar `lazytainer-<uuid>` was in restart
+loop with `panic: index out of range [0] with length 0` because lazytainer's
+`configureFromLabels()` used `os.Hostname()` which returned the host's
+hostname (not the container ID) under `--network=host`.
 
-**Root cause.** Lazytainer's `configureFromLabels()` calls
-`os.Hostname()` to discover its own container ID. On
-`--network=host`, Docker sets the container's hostname to the HOST's
-hostname (e.g. `VICTOR-ARCH`), not the container's short ID. Lazytainer
-then queries `containers/json?filters={"id":["VICTOR-ARCH"]}` and gets
-zero results, then accesses `containers[0]` → panic.
+**Why it mattered (historical).** Lazytainer required host-net to see traffic
+on the host's primary NIC (pcap-style packet counter). The forked version
+(`lazytainer-fork/`) added a `LAZYTAINER_SELF_NAME` env override to work
+around the hostname discovery panic.
 
-**Upstream status.** Lazytainer (`vmorganp/Lazytainer`) does not document
-support for host networking; no `LAZYTAINER_SELF_ID` env override
-exists. Tested with `:2.0.10` (currently `:latest`) and `:2.0.19`,
-both panic identically.
-
-**Why we need host networking.** Lazytainer reads packet counts on the
-configured `netInterface` (default `eth0`) using a pcap-style counter.
-On a bridge network it sees the container's `veth*`, not the host's
-`eth0` where the real game UDP traffic lands. Without seeing host
-eth0, it cannot detect wake-on-traffic, which defeats the entire
-purpose of the sidecar.
-
-**Fix (landed).** Forked lazytainer + added env-based self-discovery
-override. Source vendored in `lazytainer-fork/`; image built as
-`acc-lazytainer:latest`. SidecarManager passes
-`LAZYTAINER_SELF_NAME=<container_name>` at create time. Also added
-`CONTROLLER_HOST_NETIFACE` env so the operator can name the host's
-primary NIC (most cloud VMs use `eth0`; bare-metal Arch was `eno2` on
-the dev rig).
-
-Verified: sidecar `Up`, restarts=0, log shows
-`netInterface:eno2 ports:[9231 9232] sleepMethod:pause` and
-"0 received out of 5 packets needed to restart container" (pcap
-counter on eno2 wired and counting). Will auto-pause the paired ACC
-instance after `inactiveTimeout` (default 1800s) with no traffic;
-on inbound packet, unpauses.
-
-**Build the patched image whenever you bump the controller:**
-```sh
-cd lazytainer-fork
-docker build -t acc-lazytainer:latest .
-```
+Both the root cause and the workaround are moot: the `udp-wake-proxy` sidecar
+is the traffic signal (it proxies all UDP; it fires the wake callback on any
+inbound datagram while the instance is idle). No pcap, no host-net, no Docker
+access needed.
 
 ---
 

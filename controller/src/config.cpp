@@ -278,6 +278,14 @@ ControllerConfig loadConfigFromEnv()
         }
     }
 
+    // ---- Wake-proxy + instance network (Task 9 / de-host-net) ---------
+    if (auto v = env("CONTROLLER_WAKE_PROXY_IMAGE"); !v.empty()) {
+        c.wakeProxyImage = trim(std::move(v));
+    }
+    if (auto v = env("CONTROLLER_INSTANCE_NETWORK"); !v.empty()) {
+        c.instanceNetwork = trim(std::move(v));
+    }
+
     // Cookie hardening defaults:
     //   1. Explicit override via CONTROLLER_SECURE_COOKIE wins.
     //   2. CONTROLLER_PUBLIC_BASE_URL=http://... → Secure=false (HTTP only;

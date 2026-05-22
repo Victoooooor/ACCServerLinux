@@ -89,7 +89,8 @@ TEST(SidecarBuildSpecTest, ContainerNameDerivesFromInstanceId)
     SidecarManager m{client, "img:test"};
 
     auto spec = m.buildSpec(makeBaseCfg());
-    EXPECT_EQ(spec.name, "lazytainer-11111111-2222-3333-4444-555555555555");
+    // Name is now wake-proxy-<id> (was lazytainer-<id>).
+    EXPECT_EQ(spec.name, "wake-proxy-11111111-2222-3333-4444-555555555555");
 }
 
 TEST(SidecarBuildSpecTest, NameIsUniquePerInstance)
@@ -106,243 +107,81 @@ TEST(SidecarBuildSpecTest, NameIsUniquePerInstance)
 }
 
 // =========================================================================
-// Labels — the heart of the integration with lazytainer
+// Labels — wake-proxy has minimal labels (no lazytainer.group.* semantics)
 // =========================================================================
 
-TEST(SidecarBuildSpecTest, SidecarOmitsBareGroupLabel)
+TEST(SidecarBuildSpecTest, SidecarHasNoLazytainerGroupLabels)
 {
-    // CRITICAL: the bare `lazytainer.group=<id>` label must NEVER appear
-    // on the sidecar container itself — only on the target ACC instance.
-    // If the sidecar carried it too, lazytainer's getContainers() filter
-    // would return both, and the pause loop would freeze the sidecar
-    // FIRST (iterates in arbitrary order), leaving the ACC instance
-    // running while the sidecar can no longer wake it.
+    // Wake-proxy has no lazytainer.group.* labels; the proxy controls
+    // pause/wake via HTTP callbacks, not label-based Docker discovery.
     auto client = makeUnusedClient();
     SidecarManager m{client, "img:test"};
 
     auto spec = m.buildSpec(makeBaseCfg());
-    EXPECT_EQ(labelOrEmpty(spec, "lazytainer.group"), "");
-}
-
-TEST(SidecarBuildSpecTest, PortsLabelEncodesUdpThenTcp)
-{
-    auto client = makeUnusedClient();
-    SidecarManager m{client, "img:test"};
-
-    auto cfg = makeBaseCfg();
-    cfg.udpPort = 9233;
-    cfg.tcpPort = 9234;
-    auto spec = m.buildSpec(cfg);
-
-    EXPECT_EQ(labelOrEmpty(
-                  spec,
-                  "lazytainer.group.11111111-2222-3333-4444-555555555555.ports"),
-              "9233,9234");
-}
-
-TEST(SidecarBuildSpecTest, PortsLabelHandlesEdgePortNumbers)
-{
-    auto client = makeUnusedClient();
-    SidecarManager m{client, "img:test"};
-
-    auto cfg = makeBaseCfg();
-    cfg.udpPort = 1;
-    cfg.tcpPort = 65535;
-    auto spec = m.buildSpec(cfg);
-
-    EXPECT_EQ(labelOrEmpty(
-                  spec,
-                  "lazytainer.group.11111111-2222-3333-4444-555555555555.ports"),
-              "1,65535");
-}
-
-TEST(SidecarBuildSpecTest, SleepMethodIsPause)
-{
-    auto client = makeUnusedClient();
-    SidecarManager m{client, "img:test"};
-
-    auto spec = m.buildSpec(makeBaseCfg());
-    EXPECT_EQ(labelOrEmpty(
-                  spec,
-                  "lazytainer.group.11111111-2222-3333-4444-555555555555.sleepMethod"),
-              "pause");
-}
-
-TEST(SidecarBuildSpecTest, NetInterfaceDefault)
-{
-    auto client = makeUnusedClient();
-    SidecarManager m{client, "img:test"};
-
-    auto spec = m.buildSpec(makeBaseCfg());
-    EXPECT_EQ(labelOrEmpty(
-                  spec,
-                  "lazytainer.group.11111111-2222-3333-4444-555555555555.netInterface"),
-              "eth0");
-}
-
-TEST(SidecarBuildSpecTest, NetInterfaceCustom)
-{
-    auto client = makeUnusedClient();
-    SidecarManager m{client, "img:test"};
-
-    auto cfg = makeBaseCfg();
-    cfg.netInterface = "ens5";
-    auto spec = m.buildSpec(cfg);
-    EXPECT_EQ(labelOrEmpty(
-                  spec,
-                  "lazytainer.group.11111111-2222-3333-4444-555555555555.netInterface"),
-              "ens5");
-}
-
-TEST(SidecarBuildSpecTest, InactiveTimeoutDefault1800Seconds)
-{
-    auto client = makeUnusedClient();
-    SidecarManager m{client, "img:test"};
-
-    auto spec = m.buildSpec(makeBaseCfg());
-    // 30 minutes -> 1800 seconds, bare integer.
-    EXPECT_EQ(labelOrEmpty(
-                  spec,
-                  "lazytainer.group.11111111-2222-3333-4444-555555555555.inactiveTimeout"),
-              "1800");
-}
-
-TEST(SidecarBuildSpecTest, InactiveTimeoutCustomFlowsThroughAsSeconds)
-{
-    auto client = makeUnusedClient();
-    SidecarManager m{client, "img:test"};
-
-    auto cfg = makeBaseCfg();
-    cfg.inactiveTimeout = std::chrono::seconds{42};
-    auto spec = m.buildSpec(cfg);
-    EXPECT_EQ(labelOrEmpty(
-                  spec,
-                  "lazytainer.group.11111111-2222-3333-4444-555555555555.inactiveTimeout"),
-              "42");
-}
-
-TEST(SidecarBuildSpecTest, InactiveTimeoutAcceptsHours)
-{
-    auto client = makeUnusedClient();
-    SidecarManager m{client, "img:test"};
-
-    auto cfg = makeBaseCfg();
-    cfg.inactiveTimeout = std::chrono::hours{2};
-    auto spec = m.buildSpec(cfg);
-    // chrono::hours{2} -> 7200 seconds. Critical: no "h" suffix, no
-    // millisecond unit.
-    EXPECT_EQ(labelOrEmpty(
-                  spec,
-                  "lazytainer.group.11111111-2222-3333-4444-555555555555.inactiveTimeout"),
-              "7200");
-}
-
-TEST(SidecarBuildSpecTest, MinPacketThresholdDefault5)
-{
-    auto client = makeUnusedClient();
-    SidecarManager m{client, "img:test"};
-
-    auto spec = m.buildSpec(makeBaseCfg());
-    EXPECT_EQ(labelOrEmpty(
-                  spec,
-                  "lazytainer.group.11111111-2222-3333-4444-555555555555.minPacketThreshold"),
-              "5");
-}
-
-TEST(SidecarBuildSpecTest, MinPacketThresholdCustomFlowsThrough)
-{
-    auto client = makeUnusedClient();
-    SidecarManager m{client, "img:test"};
-
-    auto cfg = makeBaseCfg();
-    cfg.minPacketThreshold = 250;
-    auto spec = m.buildSpec(cfg);
-    EXPECT_EQ(labelOrEmpty(
-                  spec,
-                  "lazytainer.group.11111111-2222-3333-4444-555555555555.minPacketThreshold"),
-              "250");
-}
-
-TEST(SidecarBuildSpecTest, PollRateDefault5Seconds)
-{
-    // Default lowered from upstream's 60s to 5s so a driver's first
-    // connect attempt lands inside ACC's ~10-15s client timeout. See
-    // SidecarConfig::pollRate comment for the rationale.
-    auto client = makeUnusedClient();
-    SidecarManager m{client, "img:test"};
-
-    auto spec = m.buildSpec(makeBaseCfg());
-    EXPECT_EQ(labelOrEmpty(
-                  spec,
-                  "lazytainer.group.11111111-2222-3333-4444-555555555555.pollRate"),
-              "5");
-}
-
-TEST(SidecarBuildSpecTest, PollRateCustomFlowsThroughAsSeconds)
-{
-    auto client = makeUnusedClient();
-    SidecarManager m{client, "img:test"};
-
-    auto cfg = makeBaseCfg();
-    cfg.pollRate = std::chrono::seconds{15};
-    auto spec = m.buildSpec(cfg);
-    EXPECT_EQ(labelOrEmpty(
-                  spec,
-                  "lazytainer.group.11111111-2222-3333-4444-555555555555.pollRate"),
-              "15");
-}
-
-TEST(SidecarBuildSpecTest, EmitsExactlySixLabels)
-{
-    // Defensive: if someone adds a label they MUST add a test for it
-    // above. Number bump in this assertion forces the conversation.
-    //
-    // Six (was seven): the bare `lazytainer.group=<id>` label was
-    // removed because lazytainer's getContainers() would otherwise
-    // include the sidecar in its own pause-target list. See
-    // SidecarBuildSpecTest::SidecarOmitsBareGroupLabel.
-    auto client = makeUnusedClient();
-    SidecarManager m{client, "img:test"};
-
-    auto spec = m.buildSpec(makeBaseCfg());
-    EXPECT_EQ(spec.labels.size(), 6u);
-}
-
-TEST(SidecarBuildSpecTest, AllPerInstanceLabelsScopedByInstanceId)
-{
-    // The per-knob labels must include the instance id in their key.
-    // Without that, two sidecars on the same host would clobber each
-    // other's settings inside lazytainer's group map.
-    auto client = makeUnusedClient();
-    SidecarManager m{client, "img:test"};
-
-    auto cfg = makeBaseCfg();
-    cfg.instanceId = "abc-instance";
-    auto spec = m.buildSpec(cfg);
-
-    int scoped = 0;
+    EXPECT_EQ(labelOrEmpty(spec, "lazytainer.group"), "")
+        << "bare lazytainer.group label must not appear on wake-proxy";
     for (const auto& [k, v] : spec.labels) {
         (void)v;
-        if (k.rfind("lazytainer.group.abc-instance.", 0) == 0) ++scoped;
+        EXPECT_FALSE(k.rfind("lazytainer.group.", 0) == 0)
+            << "no lazytainer.group.* labels on wake-proxy: " << k;
     }
-    // 6 per-knob labels (ports, netInterface, sleepMethod,
-    // inactiveTimeout, minPacketThreshold, pollRate) — the 7th is the
-    // un-scoped "lazytainer.group" tag.
-    EXPECT_EQ(scoped, 6);
+}
+
+TEST(SidecarBuildSpecTest, SidecarCarriesInstanceIdLabel)
+{
+    // acc.controller.instance_id allows docker ps / operator tooling to
+    // find the proxy container the same way it finds the instance.
+    auto client = makeUnusedClient();
+    SidecarManager m{client, "img:test"};
+
+    auto spec = m.buildSpec(makeBaseCfg());
+    EXPECT_EQ(labelOrEmpty(spec, "acc.controller.instance_id"),
+              "11111111-2222-3333-4444-555555555555");
+}
+
+TEST(SidecarBuildSpecTest, EmitsExactlyOneLabel)
+{
+    // Wake-proxy only needs acc.controller.instance_id. Adding more labels
+    // requires a new test to document and vet them.
+    auto client = makeUnusedClient();
+    SidecarManager m{client, "img:test"};
+
+    auto spec = m.buildSpec(makeBaseCfg());
+    EXPECT_EQ(spec.labels.size(), 1u);
 }
 
 // =========================================================================
 // Capabilities + network mode  (H4 security hardening)
 // =========================================================================
 
-TEST(SidecarBuildSpecTest, NetworkModeIsHost)
+TEST(SidecarBuildSpecTest, NetworkModeDefaultIsAccInstances)
 {
+    // With an unmodified SidecarConfig the proxy must join the default
+    // "acc-instances" bridge so an out-of-the-box stack works without any
+    // env-var tuning.
     auto client = makeUnusedClient();
     SidecarManager m{client, "img:test"};
 
     auto spec = m.buildSpec(makeBaseCfg());
     ASSERT_TRUE(spec.networkMode.has_value());
-    EXPECT_EQ(*spec.networkMode, "host");
+    EXPECT_EQ(*spec.networkMode, "acc-instances");
+}
+
+TEST(SidecarBuildSpecTest, NetworkModeFollowsCfgNetwork)
+{
+    // When an operator overrides CONTROLLER_INSTANCE_NETWORK the sidecar
+    // MUST join the same bridge as the instance; a mismatch breaks Docker
+    // DNS resolution (acc-instance-<id> is only visible on the shared bridge).
+    auto client = makeUnusedClient();
+    SidecarManager m{client, "img:test"};
+
+    auto cfg = makeBaseCfg();
+    cfg.network = "my-game-net";
+
+    auto spec = m.buildSpec(cfg);
+    ASSERT_TRUE(spec.networkMode.has_value());
+    EXPECT_EQ(*spec.networkMode, "my-game-net")
+        << "sidecar must join the same bridge as its paired instance";
 }
 
 // H4: capDrop must contain "ALL" to discard every default Linux capability.
@@ -357,30 +196,16 @@ TEST(SidecarBuildSpecTest, CapDropAll)
         << "capDrop must contain ALL (H4: drop every default capability)";
 }
 
-// H4: only NET_RAW should be re-added; NET_ADMIN must NOT appear.
-// libpcap needs NET_RAW for BPF sockets; NET_ADMIN (interface reconfiguration,
-// routing-table writes, ARP injection) is not needed for read-only counting.
-TEST(SidecarBuildSpecTest, CapAddOnlyNetRaw)
+// Wake-proxy binds ports >1024 via the host publish; it needs NO caps re-added.
+// The old NET_RAW was required by lazytainer's libpcap — gone with the proxy.
+TEST(SidecarBuildSpecTest, CapAddIsEmpty)
 {
     auto client = makeUnusedClient();
     SidecarManager m{client, "img:test"};
 
     auto spec = m.buildSpec(makeBaseCfg());
-
-    // NET_RAW must be present — required by libpcap.
-    EXPECT_NE(std::find(spec.capAdd.begin(), spec.capAdd.end(), "NET_RAW"),
-              spec.capAdd.end())
-        << "capAdd must include NET_RAW for libpcap packet counting";
-
-    // NET_ADMIN must NOT be present — unnecessary and grants dangerous host-net
-    // mutation capabilities (routing, ARP).
-    EXPECT_EQ(std::find(spec.capAdd.begin(), spec.capAdd.end(), "NET_ADMIN"),
-              spec.capAdd.end())
-        << "capAdd must NOT include NET_ADMIN (H4: read-only pcap does not need it)";
-
-    // Exactly one capability should be re-added.
-    EXPECT_EQ(spec.capAdd.size(), 1u)
-        << "capAdd should contain exactly NET_RAW and nothing else";
+    EXPECT_TRUE(spec.capAdd.empty())
+        << "wake-proxy needs no capabilities re-added (ports >1024, no raw sockets)";
 }
 
 // H4: no-new-privileges blocks setuid escalation and seccomp profile changes.
@@ -430,43 +255,29 @@ TEST(SidecarBuildSpecTest, RestartPolicyUnlessStopped)
     EXPECT_EQ(spec.restartPolicy->name, "unless-stopped");
 }
 
-TEST(SidecarBuildSpecTest, EnvCarriesVerboseAndIpv6Disabled)
+TEST(SidecarBuildSpecTest, EnvHasNoLazytainerSpecificVars)
 {
+    // Wake-proxy replaces lazytainer entirely — VERBOSE, IPV6_DISABLED,
+    // LAZYTAINER_SELF_NAME, and DOCKER_HOST must not appear.
     auto client = makeUnusedClient();
     SidecarManager m{client, "img:test"};
 
     auto spec = m.buildSpec(makeBaseCfg());
-    EXPECT_NE(std::find(spec.env.begin(), spec.env.end(), std::string{"VERBOSE=true"}),
-              spec.env.end());
-    EXPECT_NE(std::find(spec.env.begin(), spec.env.end(),
-                        std::string{"IPV6_DISABLED=true"}),
-              spec.env.end());
-}
-
-TEST(SidecarBuildSpecTest, EnvRoutesDockerHostThroughSocketProxy)
-{
-    // Security-critical: must NOT bind /var/run/docker.sock directly. The
-    // sidecar should talk to the socket-proxy the same way the controller
-    // does. If a future refactor accidentally swaps this for a host bind
-    // mount, this test plus the absence-of-mount test below will fail.
-    auto client = makeUnusedClient();
-    SidecarManager m{client, "img:test"};
-
-    auto spec = m.buildSpec(makeBaseCfg());
-    // Sidecar runs on `network: host` and CANNOT resolve compose's
-    // internal DNS name `docker-socket-proxy`; it reaches the proxy
-    // through the loopback-published port instead. See sidecar.cpp
-    // for the matching rationale.
-    EXPECT_NE(std::find(spec.env.begin(), spec.env.end(),
-                        std::string{"DOCKER_HOST=tcp://127.0.0.1:2375"}),
-              spec.env.end());
+    for (const auto& e : spec.env) {
+        EXPECT_FALSE(e.rfind("VERBOSE=", 0) == 0)
+            << "VERBOSE is a lazytainer knob; wake-proxy does not use it";
+        EXPECT_FALSE(e.rfind("IPV6_DISABLED=", 0) == 0)
+            << "IPV6_DISABLED is a lazytainer knob; wake-proxy does not use it";
+        EXPECT_FALSE(e.rfind("LAZYTAINER_SELF_NAME=", 0) == 0)
+            << "LAZYTAINER_SELF_NAME is a lazytainer patch; not needed by proxy";
+        EXPECT_FALSE(e.rfind("DOCKER_HOST=", 0) == 0)
+            << "DOCKER_HOST must be absent: wake-proxy needs no Docker access";
+    }
 }
 
 TEST(SidecarBuildSpecTest, NoHostDockerSocketBindMount)
 {
-    // Sister assertion to the DOCKER_HOST test: there should be NO mount
-    // exposing /var/run/docker.sock into the sidecar. Mounts are the path
-    // a regression would take to give lazytainer raw socket access.
+    // Wake-proxy has no Docker access — there must be NO docker.sock mount.
     auto client = makeUnusedClient();
     SidecarManager m{client, "img:test"};
 
@@ -618,4 +429,173 @@ TEST(SidecarBuildSpecTest, ZeroLimitsAreNotEmitted)
         << "zero nanoCpus should be omitted from spec";
     EXPECT_FALSE(spec.pidsLimit.has_value())
         << "zero pidsLimit should be omitted from spec";
+}
+
+// =========================================================================
+// Task 8 — wake-proxy sidecar (replaces lazytainer)
+// =========================================================================
+//
+// The sidecar is now the UDP/TCP wake-proxy, not lazytainer. It runs on
+// the acc-instances bridge, publishes the host ports (proxy owns them),
+// needs NO Docker access, and receives wake/pause callbacks via the
+// existing LAZYTAINER_* env names (reused to avoid controller churn).
+
+TEST(SidecarBuildSpecTest, IsWakeProxyNotLazytainer)
+{
+    // Sidecar spec must be the wake-proxy shape:
+    //   * networkMode = acc-instances (bridge)
+    //   * portBindings present (proxy owns host publish)
+    //   * PROXY_UPSTREAM_HOST=acc-instance-<id> in env
+    //   * NO DOCKER_HOST env (proxy needs no Docker access)
+    auto client = makeUnusedClient();
+    SidecarManager m{client, "acc-wake-proxy:latest"};
+    auto cfg = makeBaseCfg();
+    cfg.pauseCallbackUrl = "http://127.0.0.1:8080/api/internal/instances/x/pause";
+    cfg.wakeCallbackUrl  = "http://127.0.0.1:8080/api/internal/instances/x/wake";
+    cfg.callbackToken    = "tok123";
+
+    auto spec = m.buildSpec(cfg);
+
+    ASSERT_TRUE(spec.networkMode.has_value());
+    EXPECT_EQ(*spec.networkMode, "acc-instances")
+        << "wake-proxy must join the acc-instances bridge";
+
+    // Proxy owns host publish — portBindings must be non-empty.
+    EXPECT_FALSE(spec.portBindings.empty())
+        << "wake-proxy must publish the host ports (not the instance)";
+
+    bool hasUpstream = false, hasDockerHost = false;
+    for (const auto& e : spec.env) {
+        if (e == "PROXY_UPSTREAM_HOST=acc-instance-11111111-2222-3333-4444-555555555555")
+            hasUpstream = true;
+        if (e.rfind("DOCKER_HOST=", 0) == 0)
+            hasDockerHost = true;
+    }
+    EXPECT_TRUE(hasUpstream)
+        << "env must carry PROXY_UPSTREAM_HOST=acc-instance-<full instanceId>";
+    EXPECT_FALSE(hasDockerHost)
+        << "wake-proxy needs NO Docker access — DOCKER_HOST must be absent";
+}
+
+TEST(SidecarBuildSpecTest, WakeProxyContainerNameIsCorrect)
+{
+    // Container name changes to wake-proxy-<id> so docker ps and the
+    // controller's destroy() can find it without lazytainer-* prefix.
+    auto client = makeUnusedClient();
+    SidecarManager m{client, "acc-wake-proxy:latest"};
+    auto spec = m.buildSpec(makeBaseCfg());
+    EXPECT_EQ(spec.name,
+              "wake-proxy-11111111-2222-3333-4444-555555555555");
+}
+
+TEST(SidecarBuildSpecTest, WakeProxyPublishesUdpAndTcpPorts)
+{
+    auto client = makeUnusedClient();
+    SidecarManager m{client, "acc-wake-proxy:latest"};
+    auto cfg = makeBaseCfg();
+    cfg.udpPort = 9233;
+    cfg.tcpPort = 9234;
+    auto spec = m.buildSpec(cfg);
+
+    // Both ports must appear in portBindings (host publish).
+    acc::docker::ContainerPort udpKey{9233, "udp"};
+    acc::docker::ContainerPort tcpKey{9234, "tcp"};
+    auto udpIt = spec.portBindings.find(udpKey);
+    auto tcpIt = spec.portBindings.find(tcpKey);
+    ASSERT_NE(udpIt, spec.portBindings.end())
+        << "wake-proxy must publish UDP game port on host";
+    ASSERT_NE(tcpIt, spec.portBindings.end())
+        << "wake-proxy must publish TCP game port on host";
+
+    // Binding values: host port must match and hostIp must be empty
+    // (bind on all interfaces — 0.0.0.0).
+    ASSERT_FALSE(udpIt->second.empty()) << "UDP binding list must not be empty";
+    EXPECT_EQ(udpIt->second[0].hostPort, "9233")
+        << "UDP binding hostPort must equal the configured udpPort";
+    EXPECT_EQ(udpIt->second[0].hostIp, "")
+        << "UDP binding hostIp must be empty (bind on all interfaces)";
+
+    ASSERT_FALSE(tcpIt->second.empty()) << "TCP binding list must not be empty";
+    EXPECT_EQ(tcpIt->second[0].hostPort, "9234")
+        << "TCP binding hostPort must equal the configured tcpPort";
+    EXPECT_EQ(tcpIt->second[0].hostIp, "")
+        << "TCP binding hostIp must be empty (bind on all interfaces)";
+}
+
+TEST(SidecarBuildSpecTest, WakeProxyEnvCarriesProxyKnobs)
+{
+    auto client = makeUnusedClient();
+    SidecarManager m{client, "acc-wake-proxy:latest"};
+    auto cfg = makeBaseCfg();
+    cfg.udpPort = 9231;
+    cfg.tcpPort = 9232;
+    cfg.inactiveTimeout = std::chrono::seconds{600};
+    cfg.pauseCallbackUrl = "http://127.0.0.1:8080/api/internal/instances/x/pause";
+    cfg.wakeCallbackUrl  = "http://127.0.0.1:8080/api/internal/instances/x/wake";
+    cfg.callbackToken    = "tok-abc";
+    auto spec = m.buildSpec(cfg);
+
+    // Check for all expected proxy env vars.
+    auto hasEnv = [&](std::string_view expected) -> bool {
+        for (const auto& e : spec.env) {
+            if (e == expected) return true;
+        }
+        return false;
+    };
+    auto envStartsWith = [&](std::string_view prefix) -> bool {
+        for (const auto& e : spec.env) {
+            if (e.rfind(std::string{prefix}, 0) == 0) return true;
+        }
+        return false;
+    };
+
+    EXPECT_TRUE(hasEnv("PROXY_LISTEN_UDP=9231"))
+        << "env must carry PROXY_LISTEN_UDP";
+    EXPECT_TRUE(hasEnv("PROXY_LISTEN_TCP=9232"))
+        << "env must carry PROXY_LISTEN_TCP";
+    EXPECT_TRUE(hasEnv("PROXY_UPSTREAM_UDP=9231"))
+        << "env must carry PROXY_UPSTREAM_UDP";
+    EXPECT_TRUE(hasEnv("PROXY_UPSTREAM_TCP=9232"))
+        << "env must carry PROXY_UPSTREAM_TCP";
+    EXPECT_TRUE(hasEnv("PROXY_IDLE_TIMEOUT=600"))
+        << "env must carry PROXY_IDLE_TIMEOUT in seconds";
+    EXPECT_TRUE(hasEnv("PROXY_UPSTREAM_HOST=acc-instance-11111111-2222-3333-4444-555555555555"))
+        << "env must carry PROXY_UPSTREAM_HOST=acc-instance-<full instanceId>";
+    // Existing callback env reused (controller already emits them).
+    EXPECT_TRUE(envStartsWith("LAZYTAINER_PAUSE_CALLBACK_URL="))
+        << "env must carry LAZYTAINER_PAUSE_CALLBACK_URL";
+    EXPECT_TRUE(envStartsWith("LAZYTAINER_WAKE_CALLBACK_URL="))
+        << "env must carry LAZYTAINER_WAKE_CALLBACK_URL";
+    EXPECT_TRUE(hasEnv("LAZYTAINER_CALLBACK_TOKEN=tok-abc"))
+        << "env must carry LAZYTAINER_CALLBACK_TOKEN";
+}
+
+TEST(SidecarBuildSpecTest, WakeProxyHasNoLazytainerGroupLabels)
+{
+    // Wake-proxy has no lazytainer.group.* labels (no lazytainer semantic).
+    // acc.controller.instance_id is the only label needed for ops visibility.
+    auto client = makeUnusedClient();
+    SidecarManager m{client, "acc-wake-proxy:latest"};
+    auto spec = m.buildSpec(makeBaseCfg());
+
+    for (const auto& [k, v] : spec.labels) {
+        (void)v;
+        EXPECT_FALSE(k.rfind("lazytainer.group.", 0) == 0)
+            << "unexpected lazytainer label on wake-proxy: " << k;
+    }
+}
+
+TEST(SidecarBuildSpecTest, WakeProxyHasNoCapAdd)
+{
+    // Wake-proxy binds ports >1024 — it needs NO special capabilities.
+    // capDrop ALL + no capAdd is correct and sufficient.
+    auto client = makeUnusedClient();
+    SidecarManager m{client, "acc-wake-proxy:latest"};
+    auto spec = m.buildSpec(makeBaseCfg());
+
+    EXPECT_TRUE(spec.capAdd.empty())
+        << "wake-proxy needs no capabilities re-added (ports >1024)";
+    EXPECT_NE(std::find(spec.capDrop.begin(), spec.capDrop.end(), "ALL"),
+              spec.capDrop.end())
+        << "capDrop must still contain ALL";
 }

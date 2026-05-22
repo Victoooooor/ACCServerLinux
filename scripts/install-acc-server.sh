@@ -150,7 +150,6 @@ echo
 echo "Done. Next:"
 echo "  cd docker && docker compose up -d --build"
 echo
-echo "Before exposing this stack to the public internet, harden the host:"
-echo "  sudo scripts/harden-host.sh          # C1 firewall fix (uid-1000 → socket-proxy)"
-echo "  sudo scripts/harden-host.sh --apply-userns  # also enable Docker userns-remap"
+echo "Optional: copy docker/daemon.json.example to /etc/docker/daemon.json and"
+echo "  restart dockerd to enable userland-proxy:false (kernel DNAT for game ports)."
 echo "  See docs/audit-security-selfhosted.md for full details."

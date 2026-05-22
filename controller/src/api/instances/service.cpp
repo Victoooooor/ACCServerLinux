@@ -214,7 +214,8 @@ acc::docker::ContainerCreateSpec buildAccContainerSpec(
     std::int64_t          pidsLimit,
     std::string_view      logMaxSize,
     std::string_view      logMaxFiles,
-    bool                  readonlyRootfs)
+    bool                  readonlyRootfs,
+    std::string_view      instanceNetwork)
 {
     acc::docker::ContainerCreateSpec spec;
     spec.image = std::string{accImage};
@@ -222,21 +223,25 @@ acc::docker::ContainerCreateSpec buildAccContainerSpec(
     // instance without going through the DB. Deterministic.
     spec.name = std::string{"acc-instance-"} + std::string{instanceId};
 
-    // CRITICAL label: the sidecar discovers its target via this label
-    // (see lazytainer/sidecar.hpp). Missing it = lazytainer no-op.
+    // Discovery label for `docker ps --filter label=acc.controller.instance_id=<id>`.
+    // (gotcha #10 in CLAUDE.md). The lazytainer.group label is no longer needed:
+    // the wake-proxy sidecar locates the instance by Docker-DNS name
+    // (acc-instance-<id>) on the shared bridge, not by label scanning.
     spec.labels = {
-        {"lazytainer.group", std::string{instanceId}},
         {"acc.controller.instance_id", std::string{instanceId}},
     };
 
-    // Architecture-locked decision: host network (no NAT for UDP). Port
-    // bindings are unused under host mode but ExposedPorts lets `docker ps`
-    // surface the right values to a human operator.
-    spec.networkMode = "host";
+    // Task 7 — bridged networking (de-host-net / C1 security fix).
+    // The instance joins the acc-instances bridge instead of running with
+    // --network=host. Host-publish (portBindings) belongs to the wake-proxy
+    // sidecar (Task 8); the instance is unexposed on the host.
+    // ExposedPorts lets `docker ps` surface the right values to operators.
+    spec.networkMode = std::string{instanceNetwork};
     spec.exposedPorts = {
         {udpPort, "udp"},
         {tcpPort, "tcp"},
     };
+    // Instance has NO host portBindings — the proxy publishes instead.
 
     // Mount the per-instance config dir RW into the standard accServer
     // path. Wine prefix and binary volume are mounted by the controller
@@ -466,7 +471,8 @@ drogon::Task<InstanceDetail> InstanceService::create(
                 deps_.instancePidsLimit,
                 deps_.containerLogMaxSize,
                 deps_.containerLogMaxFiles,
-                deps_.instanceReadonlyRootfs);
+                deps_.instanceReadonlyRootfs,
+                deps_.instanceNetwork);
             auto inspect = co_await deps_.docker->createContainer(spec);
             containerId = inspect.id;
             if (containerId.empty()) {
@@ -486,7 +492,8 @@ drogon::Task<InstanceDetail> InstanceService::create(
             scfg.udpPort           = udpPort;
             scfg.tcpPort           = tcpPort;
             scfg.targetContainerId = containerId;
-            scfg.netInterface      = deps_.hostNetInterface;
+            scfg.netInterface      = deps_.hostNetInterface;  // dead under wake-proxy (see config.hpp)
+            scfg.network           = deps_.instanceNetwork;
             if (!deps_.controllerInternalUrl.empty()) {
                 // Loopback callback path — sidecar POSTs us instead of
                 // touching Docker directly. Keeps the DB authoritative.
@@ -505,7 +512,7 @@ drogon::Task<InstanceDetail> InstanceService::create(
                     std::chrono::seconds{*req.idleTimeoutSeconds};
             }
             if (req.pollRateSeconds.has_value()) {
-                scfg.pollRate =
+                scfg.pollRate =  // dead under wake-proxy (see config.hpp)
                     std::chrono::seconds{*req.pollRateSeconds};
             }
             sidecarId = co_await deps_.sidecar->spawn(scfg);

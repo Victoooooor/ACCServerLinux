@@ -24,36 +24,16 @@ namespace acc::lazytainer {
 
 namespace {
 
-// One source of truth for the label prefix. Every per-instance label is
-// "lazytainer.group.<instanceId>.<knob>" — group as a noun in lazytainer's
-// vocabulary maps to "instance" in ours.
-std::string groupPrefix(std::string_view instanceId)
-{
-    std::string p;
-    p.reserve(std::string_view{"lazytainer.group."}.size() + instanceId.size());
-    p.append("lazytainer.group.");
-    p.append(instanceId);
-    return p;
-}
-
-// Render a chrono::seconds as a bare integer-second string. Lazytainer
-// parses this with strconv.Atoi so a trailing "s" would be rejected.
+// Render a chrono::seconds as a bare integer-second string for env vars.
 std::string secondsAsString(std::chrono::seconds s)
 {
     return std::to_string(s.count());
 }
 
-// "udp,tcp" — the order is fixed; lazytainer's parser is comma-split and
-// position-agnostic, but we keep UDP first because that's the gameplay
-// port and the one most likely to receive the wake-up packet.
-std::string portsLabel(std::uint16_t udp, std::uint16_t tcp)
+// Port as decimal string for env vars.
+std::string portAsString(std::uint16_t port)
 {
-    std::string out;
-    out.reserve(12);
-    out.append(std::to_string(udp));
-    out.push_back(',');
-    out.append(std::to_string(tcp));
-    return out;
+    return std::to_string(port);
 }
 
 }  // namespace
@@ -78,164 +58,92 @@ acc::docker::ContainerCreateSpec SidecarManager::buildSpec(
 
     // ---- Top-level / Config ----
     spec.image = imageRef_;
-    // Deterministic name keyed on the instance id — guarantees one sidecar
-    // per instance and lets `docker ps --filter name=lazytainer-...` work
-    // from the host without going through the controller.
-    spec.name = "lazytainer-" + cfg.instanceId;
+    // Deterministic name: wake-proxy-<instanceId>.
+    // Lets `docker ps --filter name=wake-proxy-...` work without the DB.
+    spec.name = "wake-proxy-" + cfg.instanceId;
 
-    // Environment:
-    //   VERBOSE        — turn on lazytainer's detailed logging so the
-    //                    controller's log-tail UI surfaces useful state.
-    //   IPV6_DISABLED  — we don't allocate v6 ports for ACC instances,
-    //                    so skip the v6 packet counters entirely.
-    //   DOCKER_HOST    — route lazytainer's Docker SDK through the same
-    //                    Tecnativa socket-proxy the controller uses, so a
-    //                    sidecar compromise doesn't equal raw socket
-    //                    access. lazytainer uses the standard Go Docker
-    //                    SDK which respects DOCKER_HOST via client.FromEnv().
-    //                    The socket-proxy MUST expose containers/pause +
-    //                    containers/unpause (compose env: PAUSE=1) for
-    //                    this to work; that's tracked in docker/compose.yml.
+    // ---- Environment ----
+    // The wake-proxy reads its config entirely from env vars:
     //
-    //                    Security tradeoff (chosen path = socket-proxy):
-    //                      * pro: sidecar shares the controller's least-privilege
-    //                        Docker surface — read containers + pause/unpause
-    //                        only. A compromised lazytainer cannot exec into
-    //                        a container, build images, or write the host fs.
-    //                      * con: a network hop is added between sidecar and
-    //                        daemon; if socket-proxy is down, sidecars lose
-    //                        their ability to pause/unpause and effectively
-    //                        no-op (lazytainer logs DSN errors but does not
-    //                        crash).
-    //                      * fallback (NOT used here): bind-mount
-    //                        /var/run/docker.sock read-write into the
-    //                        sidecar. Simpler, but a sidecar compromise
-    //                        would equal root on the host — which is the
-    //                        exact reason we run socket-proxy.
-    //                    See docs/architecture.md "Docker Engine API access
-    //                    pattern" for the matching argument used for the
-    //                    controller itself.
-    // Sidecar runs on `network: host` (needs to see host-iface packet
-    // counters for wake-on-traffic), which means it CANNOT resolve the
-    // compose-internal DNS name `docker-socket-proxy`. The proxy is
-    // therefore also published on loopback (`127.0.0.1:2375` — see
-    // docker/compose.yml ports stanza) and the sidecar reaches it via
-    // that address.
+    //   PROXY_UPSTREAM_HOST — Docker-DNS name of the ACC instance container
+    //                         on the shared acc-instances bridge. The proxy
+    //                         NATs UDP and forwards TCP to this host.
+    //
+    //   PROXY_LISTEN_UDP/TCP    — the port numbers the proxy listens on.
+    //   PROXY_UPSTREAM_UDP/TCP  — the port numbers on the upstream instance.
+    //                             (same values as the listen ports; instance
+    //                             uses the same port pair on the bridge).
+    //
+    //   PROXY_IDLE_TIMEOUT  — seconds of no traffic before the pause callback
+    //                         fires. Matches the SidecarConfig::inactiveTimeout.
+    //
+    //   LAZYTAINER_WAKE_CALLBACK_URL  — existing controller endpoint; the
+    //   LAZYTAINER_PAUSE_CALLBACK_URL   proxy reuses these env names (controller
+    //   LAZYTAINER_CALLBACK_TOKEN       already emits them) to avoid churn.
+    //
+    // The proxy needs NO Docker access — pause/wake is delegated to the
+    // controller via the token-gated HTTP callbacks above. DOCKER_HOST is
+    // therefore intentionally absent.
     spec.env = {
-        "VERBOSE=true",
-        "IPV6_DISABLED=true",
-        "DOCKER_HOST=tcp://127.0.0.1:2375",
-        // LAZYTAINER_SELF_NAME bypasses the os.Hostname()-based self-
-        // discovery that doesn't work under --network=host. Set to the
-        // container's name we picked above so the patched lazytainer
-        // can find itself in `docker containers list` output without
-        // depending on the (incorrect) hostname. See sidecar.hpp's
-        // imageRef comment + docs/known-issues.md.
-        std::string{"LAZYTAINER_SELF_NAME="} + spec.name,
+        std::string{"PROXY_UPSTREAM_HOST=acc-instance-"} + cfg.instanceId,
+        std::string{"PROXY_LISTEN_UDP="}    + portAsString(cfg.udpPort),
+        std::string{"PROXY_LISTEN_TCP="}    + portAsString(cfg.tcpPort),
+        std::string{"PROXY_UPSTREAM_UDP="}  + portAsString(cfg.udpPort),
+        std::string{"PROXY_UPSTREAM_TCP="}  + portAsString(cfg.tcpPort),
+        std::string{"PROXY_IDLE_TIMEOUT="}  + secondsAsString(cfg.inactiveTimeout),
     };
-    // Callback URLs: when set, lazytainer-fork POSTs to these instead of
-    // hitting the Docker pause/unpause API. This keeps the controller's
-    // DB authoritative (the loopback /api/internal/* handler updates
-    // the row + then calls Docker). Empty -> fall back to upstream
-    // direct-Docker behaviour. See config.hpp::SidecarConfig for the
-    // wire-format and the loopback-only contract.
-    if (!cfg.pauseCallbackUrl.empty()) {
-        spec.env.emplace_back(
-            std::string{"LAZYTAINER_PAUSE_CALLBACK_URL="} + cfg.pauseCallbackUrl);
-    }
     if (!cfg.wakeCallbackUrl.empty()) {
         spec.env.emplace_back(
             std::string{"LAZYTAINER_WAKE_CALLBACK_URL="} + cfg.wakeCallbackUrl);
     }
-    // Per-instance bearer the fork includes in X-Lazytainer-Token header
-    // on every callback. The controller refuses callbacks whose header
-    // doesn't match `instances.internal_token` for this id. Emitted only
-    // when callback URLs are set — without a callback there's nothing
-    // for the token to authorize.
-    //
-    // Security note (L1 — accepted, low severity):
-    //   The token (256-bit, RAND_bytes) lives in two plaintext locations:
-    //     1. This env var — visible via `docker inspect <sidecar-container>`.
-    //     2. The `instances.internal_token` SQLite column.
-    //   Anyone who can reach the Tecnativa socket-proxy and issue
-    //   `GET /containers/<id>/json` (CONTAINERS=1 permits this) can read it.
-    //   Exposure is contained by the C1 host-firewall rule that blocks the
-    //   game uid (1000) from reaching the proxy on 127.0.0.1:2375 — the only
-    //   local processes that can reach the proxy are the controller (bridge)
-    //   and lazytainer sidecars (uid 0 / root), both of which already hold
-    //   the token legitimately.  The token cannot be changed in-place; to
-    //   rotate it, recreate the instance (UI: Delete → Create).
-    //   Longer-term: a Docker-free lazytainer fork would let us remove the
-    //   loopback proxy publish entirely, closing the inspect path at the root.
-    //   See docs/audit-security-selfhosted.md "L1" for the full trade-off.
+    if (!cfg.pauseCallbackUrl.empty()) {
+        spec.env.emplace_back(
+            std::string{"LAZYTAINER_PAUSE_CALLBACK_URL="} + cfg.pauseCallbackUrl);
+    }
+    // Per-instance bearer token the proxy includes in X-Lazytainer-Token on
+    // every callback. Security note (L1): visible via docker inspect — contained
+    // because the game container can no longer reach the socket-proxy once C1 is
+    // closed by de-host-net (bridge isolation). See audit-security-selfhosted.md.
     if (!cfg.callbackToken.empty()) {
         spec.env.emplace_back(
             std::string{"LAZYTAINER_CALLBACK_TOKEN="} + cfg.callbackToken);
     }
 
     // ---- Labels ----
-    // Lazytainer reads its OWN labels for per-group `lazytainer.group.
-    // <id>.<knob>` config, then finds the PAUSE TARGETS by listing
-    // containers whose `lazytainer.group` label matches the group name.
-    //
-    // CRITICAL: the sidecar itself MUST NOT carry the bare
-    // `lazytainer.group=<instanceId>` label. If it does, lazytainer
-    // includes the sidecar in the target list and pauses it first,
-    // freezing itself before it can pause the actual ACC instance.
-    // Observed: sidecar status=paused, ACC instance still running. The
-    // ACC instance carries that label on its own (set by service.cpp);
-    // that's the only place it belongs.
-    //
-    // Self-discovery for THIS container uses the LAZYTAINER_SELF_NAME
-    // env var (handled by our lazytainer-fork patch) — see sidecar.hpp.
-    const auto p = groupPrefix(cfg.instanceId);
+    // Minimal: only the instance-id label for docker ps / operator tooling.
+    // The proxy locates the instance by Docker-DNS name (acc-instance-<id>)
+    // on the shared bridge, not by label scanning — no lazytainer.group.* needed.
     spec.labels = {
-        {p + ".ports",                    portsLabel(cfg.udpPort, cfg.tcpPort)},
-        {p + ".netInterface",             cfg.netInterface},
-        {p + ".sleepMethod",              "pause"},
-        {p + ".inactiveTimeout",          secondsAsString(cfg.inactiveTimeout)},
-        {p + ".minPacketThreshold",       std::to_string(cfg.minPacketThreshold)},
-        {p + ".pollRate",                 secondsAsString(cfg.pollRate)},
+        {"acc.controller.instance_id", cfg.instanceId},
     };
 
-    // ---- HostConfig ----
-    // Lazytainer needs to read raw packet counters from the host's network
-    // namespace — host networking is required for that. We harden the
-    // privilege surface as aggressively as the runtime requirement allows:
+    // ---- HostConfig — network + publish ----
+    // The proxy joins the acc-instances bridge so Docker DNS resolves
+    // acc-instance-<id> to the ACC container. The proxy publishes the host
+    // ports — the ACC instance container itself has no host portBindings.
     //
-    //   capDrop=ALL  — discard every default Linux capability (CHOWN,
-    //                  DAC_OVERRIDE, SETUID, KILL, NET_BIND_SERVICE, …).
-    //                  The image's entrypoint is a statically-linked Go
-    //                  binary; it does not need shell default caps.
+    // Port bindings: host 0.0.0.0:<port> -> container <port>/<proto>.
+    // Empty hostIp = bind on all interfaces (0.0.0.0).
+    spec.networkMode = cfg.network;
+    {
+        acc::docker::ContainerPort udpKey{cfg.udpPort, "udp"};
+        acc::docker::ContainerPort tcpKey{cfg.tcpPort, "tcp"};
+        acc::docker::PortBinding   udpBind{"", portAsString(cfg.udpPort)};
+        acc::docker::PortBinding   tcpBind{"", portAsString(cfg.tcpPort)};
+        spec.portBindings[udpKey] = {udpBind};
+        spec.portBindings[tcpKey] = {tcpBind};
+    }
+
+    // ---- Hardening (H2/H4/M1/M5 — all carried forward) ----
     //
-    //   capAdd=NET_RAW  — libpcap's BPF socket (SOCK_RAW) is the mechanism
-    //                     lazytainer uses to count inbound packets per port.
-    //                     NET_RAW is the minimum capability that enables
-    //                     raw-packet sockets. NET_ADMIN is NOT added back;
-    //                     it grants interface reconfiguration, routing table
-    //                     writes, and ARP manipulation — none of which the
-    //                     read-only packet counter needs. Dropping it means a
-    //                     compromised sidecar cannot manipulate host routing
-    //                     or inject ARP entries. (H4 finding in
-    //                     docs/audit-security-selfhosted.md.)
-    //
-    //   securityOpt no-new-privileges  — blocks setuid/setgid binaries and
-    //                     seccomp/AppArmor profile escalation. Prevents a
-    //                     compromised sidecar from gaining additional
-    //                     capabilities even if a setuid binary is somehow
-    //                     introduced into the image layer.
-    //
-    //   user 65534:65534  — "nobody": a well-known unprivileged uid/gid
-    //                     present on Alpine (the lazytainer base image).
-    //                     The Go binary is statically linked and does not
-    //                     need to write to the filesystem, so non-root is
-    //                     safe. Running as uid 65534 keeps it distinct from
-    //                     the ACC game container's uid 1000 (acc user),
-    //                     which is important for the C1 iptables mitigation
-    //                     that filters by uid-owner. (H4 + C1 in the audit.)
-    spec.networkMode = "host";
+    //   capDrop=ALL             — discard every default Linux capability.
+    //                             The proxy is a static Go binary; it needs
+    //                             no shell/setuid/raw-socket caps.
+    //   capAdd=(none)           — ports are >1024, no NET_RAW/NET_ADMIN needed.
+    //   securityOpt no-new-priv — blocks setuid escalation (same as instance).
+    //   user 65534:65534        — "nobody"; distinct from the ACC uid 1000.
     spec.capDrop     = {"ALL"};
-    spec.capAdd      = {"NET_RAW"};
+    // capAdd intentionally empty — proxy needs no capabilities re-added.
     spec.securityOpt = {"no-new-privileges:true"};
     spec.user        = "65534:65534";
 
@@ -254,11 +162,11 @@ acc::docker::ContainerCreateSpec SidecarManager::buildSpec(
         spec.logConfig = std::move(lc);
     }
 
-    // M5 hardening: lazytainer is stateless — it persists nothing to disk
-    // and carries no mutable configuration on the rootfs. Lock the rootfs
-    // read-only unconditionally. The only writable path the upstream Go
-    // binary may need is /tmp (scratch for Go runtime + haproxy-style
-    // temporary files, if any). A small tmpfs there is sufficient.
+    // M5 hardening: the wake-proxy is stateless — it persists nothing to
+    // disk and carries no mutable configuration on the rootfs. Lock the
+    // rootfs read-only unconditionally. The only writable path the Go
+    // binary may need is /tmp (scratch for Go runtime + temporary files,
+    // if any). A small tmpfs there is sufficient.
     spec.readonlyRootfs = true;
     spec.tmpfs = {{"/tmp", "size=32m,mode=1777"}};
 
@@ -299,10 +207,10 @@ drogon::Task<std::string> SidecarManager::recreate(
 
 drogon::Task<void> SidecarManager::destroy(std::string_view sidecarId)
 {
-    // Best-effort stop with a 5-second grace — lazytainer's main loop
-    // checks the signal channel every second so this is comfortably
-    // generous. A missing container (404) is treated as success because
-    // the caller's goal state ("gone") is already true.
+    // Best-effort stop with a 5-second grace — the wake-proxy is a static
+    // Go binary that responds to SIGTERM promptly; 5s is generous headroom.
+    // A missing container (404) is treated as success because the caller's
+    // goal state ("gone") is already true.
     try {
         co_await docker_.stopContainer(sidecarId, std::chrono::seconds{5});
     } catch (const acc::docker::DockerNotFound&) {

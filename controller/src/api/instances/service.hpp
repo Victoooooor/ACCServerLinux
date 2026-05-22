@@ -188,24 +188,19 @@ struct ServiceDeps {
     // Base port for allocation. Architecture default 9231.
     int basePort{9231};
 
-    // Name of the HOST network interface lazytainer sidecars should
-    // listen on (via libpcap counter) to detect wake-on-traffic. Set
-    // from CONTROLLER_HOST_NETIFACE env. Default `eth0` because that's
-    // what most cloud VMs name their primary NIC; on bare-metal Arch /
-    // modern systemd hosts it'll usually be `eno1` / `enp*` / etc.
-    // (run `ip route get 8.8.8.8` on the host to see the default).
+    // DEAD under wake-proxy (was lazytainer's pcap NIC); unused.
     std::string hostNetInterface{"eth0"};
 
-    // Base URL the lazytainer sidecar uses to POST pause/wake callbacks
-    // back into the controller. Sidecar runs on --network=host, so
-    // 127.0.0.1:<controller-host-port> reaches the controller's
-    // published port via host loopback. The /api/internal/* endpoints
-    // gate by source IP == loopback; from external networks they 403.
+    // Base URL the wake-proxy sidecar POSTs pause/wake callbacks to.
+    // The sidecar is bridged (acc-instances network) and resolves the
+    // controller by Docker-DNS name. Callbacks are authenticated by a
+    // per-instance token (X-Lazytainer-Token) accepted from any peer
+    // that presents the matching value — the bridge/DNS model replaces
+    // the old loopback + source-IP gate.
     //
-    // Empty => no callbacks emitted, sidecar falls back to hitting
-    // Docker pause/unpause directly (faster, but the controller DB
-    // will drift).
-    std::string controllerInternalUrl{"http://127.0.0.1:8080"};
+    // Empty => no callbacks emitted (DB status drifts). This is NOT a
+    // Docker-pause fallback — the wake-proxy has no Docker socket access.
+    std::string controllerInternalUrl{"http://acc-controller:8080"};
 
     // ---- Instance resource limits (H1) ---------------------------------
     // Applied to the ACC instance container on create. Defaults mirror
@@ -233,6 +228,13 @@ struct ServiceDeps {
     // ReadonlyRootfs + tmpfs for Wine-writable paths. Defaults to false until
     // validated in the Wine image. See config.hpp for the full rationale.
     bool instanceReadonlyRootfs{false};
+
+    // Docker bridge network name for ACC instance containers.
+    // Instances are connected to this network instead of running with
+    // --network=host. The wake-proxy sidecar joins the same network and
+    // forwards traffic to the instance by Docker-DNS name. Matches
+    // CONTROLLER_INSTANCE_NETWORK env var (default "acc-instances").
+    std::string instanceNetwork{"acc-instances"};
 };
 
 // ---------------------------------------------------------------------------
@@ -315,6 +317,11 @@ private:
 // `readonlyRootfs` gates M5 hardening: when true, ReadonlyRootfs=true is set
 // on HostConfig and explicit tmpfs entries are added for paths Wine must write
 // at runtime. Defaults to false; only enable after runtime validation.
+//
+// `instanceNetwork`: Docker bridge network name (default "acc-instances").
+// The instance connects to this bridge rather than running host-net; the
+// wake-proxy sidecar joins the same network and reaches the instance by
+// Docker-DNS name. No host portBindings on the instance (proxy publishes).
 [[nodiscard]] acc::docker::ContainerCreateSpec buildAccContainerSpec(
     std::string_view              instanceId,
     std::string_view              accImage,
@@ -322,12 +329,13 @@ private:
     std::uint16_t                 tcpPort,
     const std::filesystem::path&  configDir,
     const std::filesystem::path&  accBinaryHostPath,
-    std::int64_t                  memoryBytes  = 2LL * 1024 * 1024 * 1024,
-    std::int64_t                  nanoCpus     = 2'000'000'000LL,
-    std::int64_t                  pidsLimit    = 512,
-    std::string_view              logMaxSize  = "10m",
-    std::string_view              logMaxFiles = "3",
-    bool                          readonlyRootfs = false);
+    std::int64_t                  memoryBytes     = 2LL * 1024 * 1024 * 1024,
+    std::int64_t                  nanoCpus        = 2'000'000'000LL,
+    std::int64_t                  pidsLimit       = 512,
+    std::string_view              logMaxSize      = "10m",
+    std::string_view              logMaxFiles     = "3",
+    bool                          readonlyRootfs  = false,
+    std::string_view              instanceNetwork = "acc-instances");
 
 // Generate a fresh 128-bit UUID (version 4) as a lowercase hex string with
 // dashes (8-4-4-4-12). Uses OpenSSL RAND_bytes for entropy.

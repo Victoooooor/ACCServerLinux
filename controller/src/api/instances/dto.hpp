@@ -47,6 +47,9 @@ namespace acc::api::instances {
 // counters; it's also the upper bound on wake-from-paused latency.
 // Default 5s (in SidecarConfig::pollRate) keeps a driver's first
 // connect attempt well within ACC's 10-15s client timeout.
+//
+// NOTE: currently a no-op — the wake-proxy has no poll interval.
+// Accepted for API compat; pending removal.
 struct CreateInstanceRequest {
     std::string                     name;
     acc::instance::InstanceConfig   config;

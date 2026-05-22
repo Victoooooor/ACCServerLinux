@@ -549,3 +549,73 @@ TEST(SidecarBuildSpecTest, TmpfsContainsTmpEntry)
     }
     EXPECT_TRUE(hasTmp) << "sidecar tmpfs list must include /tmp";
 }
+
+// Resource limits (H2 fix)
+// =========================================================================
+
+TEST(SidecarBuildSpecTest, DefaultLimitsApplied)
+{
+    // When constructed with default SidecarResourceLimits the buildSpec output
+    // must carry memoryBytes, nanoCpus, and pidsLimit so the daemon enforces
+    // the cap. Without these a single compromised sidecar could OOM the host.
+    auto client = makeUnusedClient();
+    SidecarManager m{client, "img:test"};  // default limits
+
+    auto spec = m.buildSpec(makeBaseCfg());
+
+    ASSERT_TRUE(spec.memoryBytes.has_value());
+    EXPECT_EQ(*spec.memoryBytes, 64LL * 1024 * 1024)
+        << "default sidecar memory limit should be 64 MiB";
+
+    ASSERT_TRUE(spec.nanoCpus.has_value());
+    EXPECT_EQ(*spec.nanoCpus, 100'000'000LL)
+        << "default sidecar CPU limit should be 0.1 CPU (100_000_000 ns/s)";
+
+    ASSERT_TRUE(spec.pidsLimit.has_value());
+    EXPECT_EQ(*spec.pidsLimit, 64LL)
+        << "default sidecar PID limit should be 64";
+}
+
+TEST(SidecarBuildSpecTest, CustomLimitsFlowThrough)
+{
+    // Custom SidecarResourceLimits must flow into the spec unchanged.
+    auto client = makeUnusedClient();
+    SidecarResourceLimits limits;
+    limits.memoryBytes = 128LL * 1024 * 1024;  // 128 MiB
+    limits.nanoCpus    = 250'000'000LL;          // 0.25 CPU
+    limits.pidsLimit   = 32LL;
+    SidecarManager m{client, "img:test", limits};
+
+    auto spec = m.buildSpec(makeBaseCfg());
+
+    ASSERT_TRUE(spec.memoryBytes.has_value());
+    EXPECT_EQ(*spec.memoryBytes, 128LL * 1024 * 1024);
+
+    ASSERT_TRUE(spec.nanoCpus.has_value());
+    EXPECT_EQ(*spec.nanoCpus, 250'000'000LL);
+
+    ASSERT_TRUE(spec.pidsLimit.has_value());
+    EXPECT_EQ(*spec.pidsLimit, 32LL);
+}
+
+TEST(SidecarBuildSpecTest, ZeroLimitsAreNotEmitted)
+{
+    // A zero value for any limit means "daemon default" (unlimited). The spec
+    // should carry std::nullopt for those fields so the daemon key is absent
+    // from the JSON body (matches Docker's "absent == keep default" semantics).
+    auto client = makeUnusedClient();
+    SidecarResourceLimits limits;
+    limits.memoryBytes = 0;
+    limits.nanoCpus    = 0;
+    limits.pidsLimit   = 0;
+    SidecarManager m{client, "img:test", limits};
+
+    auto spec = m.buildSpec(makeBaseCfg());
+
+    EXPECT_FALSE(spec.memoryBytes.has_value())
+        << "zero memoryBytes should be omitted from spec";
+    EXPECT_FALSE(spec.nanoCpus.has_value())
+        << "zero nanoCpus should be omitted from spec";
+    EXPECT_FALSE(spec.pidsLimit.has_value())
+        << "zero pidsLimit should be omitted from spec";
+}

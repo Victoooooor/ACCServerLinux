@@ -162,10 +162,15 @@ int main(int /*argc*/, char* /*argv*/[])
     acc::docker::Client dockerClient(
         acc::docker::Client::Config{.baseUrl = cfg.dockerApiUrl});
 
+    acc::lazytainer::SidecarResourceLimits sidecarLimits;
+    sidecarLimits.memoryBytes = cfg.sidecarMemoryBytes;
+    sidecarLimits.nanoCpus    = cfg.sidecarNanoCpus;
+    sidecarLimits.pidsLimit   = cfg.sidecarPidsLimit;
     acc::lazytainer::SidecarManager sidecar(dockerClient,
-                                           /*imageRef=*/"acc-lazytainer:latest",
-                                           cfg.containerLogMaxSize,
-                                           cfg.containerLogMaxFiles);
+                                            "acc-lazytainer:latest",
+                                            sidecarLimits,
+                                            cfg.containerLogMaxSize,
+                                            cfg.containerLogMaxFiles);
 
     acc::ws::BusRegistry busRegistry;
 
@@ -193,6 +198,7 @@ int main(int /*argc*/, char* /*argv*/[])
     svcDeps.sidecar               = sidecarAdapter.get();
     svcDeps.configRoot            = cfg.accCfgRoot;
     svcDeps.accBinaryHostPath     = cfg.accBinaryPath;
+    svcDeps.maxInstances          = cfg.maxInstances;
     svcDeps.hostNetInterface      = cfg.hostNetInterface;
     svcDeps.controllerInternalUrl = cfg.controllerInternalUrl;
     svcDeps.instanceMemoryBytes   = cfg.instanceMemoryBytes;

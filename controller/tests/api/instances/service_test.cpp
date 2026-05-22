@@ -234,6 +234,9 @@ protected:
         deps_.basePort          = 9231;
         deps_.now               = [] { return std::int64_t{42}; };
 
+        // Set a generous cap so existing tests don't hit it accidentally.
+        deps_.maxInstances = 100;
+
         service_ = std::make_unique<InstanceService>(deps_);
     }
 
@@ -439,6 +442,54 @@ TEST_F(InstanceServiceTest, CreateRefusesDuplicateName)
     EXPECT_THROW({
         drogon::sync_wait(service_->create(makeRequest("dup"), ownerId_));
     }, InstanceConflictError);
+}
+
+// =========================================================================
+// create() — max-instance cap (H2 fix)
+// =========================================================================
+
+TEST_F(InstanceServiceTest, CreateRefusesWhenAtMaxInstances)
+{
+    // Set cap to 1, create one instance — the second must be rejected.
+    deps_.maxInstances = 1;
+    service_ = std::make_unique<InstanceService>(deps_);
+
+    drogon::sync_wait(service_->create(makeRequest("cap-first"), ownerId_));
+
+    EXPECT_THROW({
+        drogon::sync_wait(service_->create(makeRequest("cap-second"), ownerId_));
+    }, InstanceConflictError)
+        << "second create() must throw InstanceConflictError when maxInstances=1";
+}
+
+TEST_F(InstanceServiceTest, CreateAllowedAtExactlyCapMinus1)
+{
+    // With a cap of 2, we can create exactly 2 instances (0 and 1 are ok;
+    // the 3rd is refused). Verify the boundary is >= (not >).
+    deps_.maxInstances = 2;
+    service_ = std::make_unique<InstanceService>(deps_);
+
+    drogon::sync_wait(service_->create(makeRequest("cap-a"), ownerId_));
+    drogon::sync_wait(service_->create(makeRequest("cap-b"), ownerId_));
+
+    EXPECT_THROW({
+        drogon::sync_wait(service_->create(makeRequest("cap-c"), ownerId_));
+    }, InstanceConflictError)
+        << "third create() must throw InstanceConflictError when maxInstances=2";
+}
+
+TEST_F(InstanceServiceTest, MaxInstancesZeroMeansUnlimited)
+{
+    // maxInstances=0 disables the cap entirely. Create two instances without
+    // hitting a limit error.
+    deps_.maxInstances = 0;
+    service_ = std::make_unique<InstanceService>(deps_);
+
+    // Should not throw even with the cap logically disabled.
+    EXPECT_NO_THROW({
+        drogon::sync_wait(service_->create(makeRequest("uncapped-a"), ownerId_));
+        drogon::sync_wait(service_->create(makeRequest("uncapped-b"), ownerId_));
+    });
 }
 
 // =========================================================================

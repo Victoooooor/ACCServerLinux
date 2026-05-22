@@ -234,6 +234,50 @@ ControllerConfig loadConfigFromEnv()
             (lower == "1" || lower == "true" || lower == "yes" || lower == "on");
     }
 
+    // ---- Instance cap ---------------------------------------------------
+    if (auto v = env("CONTROLLER_MAX_INSTANCES"); !v.empty()) {
+        int parsed = 0;
+        if (parseInt(trim(v), parsed) && parsed >= 1 && parsed <= 1000) {
+            c.maxInstances = parsed;
+        } else {
+            c.warnings.emplace_back(
+                "CONTROLLER_MAX_INSTANCES invalid (\"" + v +
+                "\"); using default " + std::to_string(c.maxInstances));
+        }
+    }
+
+    // ---- Sidecar resource limits ----------------------------------------
+    if (auto v = env("CONTROLLER_SIDECAR_MEMORY_BYTES"); !v.empty()) {
+        int64_t parsed = 0;
+        if (parseInt64(trim(v), parsed) && parsed >= 0) {
+            c.sidecarMemoryBytes = parsed;
+        } else {
+            c.warnings.emplace_back(
+                "CONTROLLER_SIDECAR_MEMORY_BYTES invalid (\"" + v +
+                "\"); using default " + std::to_string(c.sidecarMemoryBytes));
+        }
+    }
+    if (auto v = env("CONTROLLER_SIDECAR_NANO_CPUS"); !v.empty()) {
+        int64_t parsed = 0;
+        if (parseInt64(trim(v), parsed) && parsed >= 0) {
+            c.sidecarNanoCpus = parsed;
+        } else {
+            c.warnings.emplace_back(
+                "CONTROLLER_SIDECAR_NANO_CPUS invalid (\"" + v +
+                "\"); using default " + std::to_string(c.sidecarNanoCpus));
+        }
+    }
+    if (auto v = env("CONTROLLER_SIDECAR_PIDS_LIMIT"); !v.empty()) {
+        int64_t parsed = 0;
+        if (parseInt64(trim(v), parsed) && parsed >= 0) {
+            c.sidecarPidsLimit = parsed;
+        } else {
+            c.warnings.emplace_back(
+                "CONTROLLER_SIDECAR_PIDS_LIMIT invalid (\"" + v +
+                "\"); using default " + std::to_string(c.sidecarPidsLimit));
+        }
+    }
+
     // Cookie hardening defaults:
     //   1. Explicit override via CONTROLLER_SECURE_COOKIE wins.
     //   2. CONTROLLER_PUBLIC_BASE_URL=http://... → Secure=false (HTTP only;

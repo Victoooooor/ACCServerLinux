@@ -389,9 +389,25 @@ drogon::Task<InstanceDetail> InstanceService::create(
         throw std::runtime_error("db connection unavailable");
     }
 
+    // ---- Max-instance cap ----
+    // Reject creation when the aggregate instance count has reached the
+    // configured cap. Bounds worst-case host load to:
+    //   maxInstances * per-instance-resource-limits.
+    // We read the full list rather than a COUNT(*) so the check and the
+    // name-uniqueness check below share one DB round-trip.
+    const auto existing = acc::db::listInstances(*conn);
+    if (deps_.maxInstances > 0 &&
+        static_cast<int>(existing.size()) >= deps_.maxInstances) {
+        throw InstanceConflictError(
+            "instance limit reached (" +
+            std::to_string(deps_.maxInstances) + ")");
+    }
+
     // ---- Name uniqueness (cheap pre-check) ----
-    if (acc::db::findInstanceByName(*conn, req.name).has_value()) {
-        throw InstanceConflictError("name already in use: " + req.name);
+    for (const auto& row : existing) {
+        if (row.name == req.name) {
+            throw InstanceConflictError("name already in use: " + req.name);
+        }
     }
 
     // ---- Port allocation ----

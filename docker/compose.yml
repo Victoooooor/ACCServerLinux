@@ -83,6 +83,11 @@ services:
     # no other writable surface, so keeping the fs read-write is acceptable.
     security_opt:
       - no-new-privileges:true
+    # Resource limits (H2 fix): bound the proxy so a compromised or runaway
+    # proxy cannot exhaust host memory/CPU/PIDs.
+    mem_limit: 256m
+    cpus: 0.5
+    pids_limit: 128
 
   # ---------------------------------------------------------------------------
   # controller
@@ -171,6 +176,8 @@ services:
       retries: 3
       start_period: 20s
     mem_limit: 512m
+    cpus: "2.0"
+    pids_limit: 512
     security_opt:
       - no-new-privileges:true
 

@@ -174,6 +174,13 @@ struct ServiceDeps {
     // instance at /opt/server/binary. Empty -> mount omitted (test only).
     std::filesystem::path accBinaryHostPath;
 
+    // Hard cap on the number of ACC instances that may exist concurrently.
+    // create() rejects with InstanceConflictError when the current DB row
+    // count >= maxInstances. Bounds worst-case host load:
+    //   maxInstances * per-instance-resource-limits.
+    // Default 10; override via CONTROLLER_MAX_INSTANCES env.
+    int maxInstances{10};
+
     // Configuration knob: maximum number of port slots. Allocator walks
     // 0..maxPortSlots-1 looking for a free pair. 100 == architecture cap.
     int maxPortSlots{100};

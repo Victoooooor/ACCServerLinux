@@ -149,3 +149,8 @@ fi
 echo
 echo "Done. Next:"
 echo "  cd docker && docker compose up -d --build"
+echo
+echo "Before exposing this stack to the public internet, harden the host:"
+echo "  sudo scripts/harden-host.sh          # C1 firewall fix (uid-1000 → socket-proxy)"
+echo "  sudo scripts/harden-host.sh --apply-userns  # also enable Docker userns-remap"
+echo "  See docs/audit-security-selfhosted.md for full details."

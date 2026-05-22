@@ -45,9 +45,14 @@ public:
     // and SidecarManager::buildSpec for the matching env wiring.
     //
     // Build from this repo: `cd lazytainer-fork && docker build -t acc-lazytainer:latest .`
+    // logMaxSize / logMaxFiles: json-file logging driver limits emitted as
+    // HostConfig.LogConfig on every sidecar container (M1 disk cap fix).
+    // Defaults match ControllerConfig::containerLogMaxSize/Files.
     explicit SidecarManager(
         acc::docker::Client& docker,
-        std::string          imageRef = "acc-lazytainer:latest");
+        std::string          imageRef    = "acc-lazytainer:latest",
+        std::string          logMaxSize  = "10m",
+        std::string          logMaxFiles = "3");
 
     // Non-copyable, non-movable: the manager holds a Client& reference,
     // so moving it would invalidate the bound docker_ in callers.
@@ -93,6 +98,8 @@ public:
 private:
     acc::docker::Client& docker_;
     std::string          imageRef_;
+    std::string          logMaxSize_;
+    std::string          logMaxFiles_;
 };
 
 }  // namespace acc::lazytainer

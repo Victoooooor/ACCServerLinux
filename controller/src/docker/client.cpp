@@ -107,6 +107,16 @@ Json::Value toJson(const VolumeMount& m)
     return j;
 }
 
+Json::Value toJson(const ContainerLogConfig& lc)
+{
+    Json::Value j(Json::objectValue);
+    j["Type"] = lc.driver;
+    Json::Value opts(Json::objectValue);
+    for (const auto& [k, v] : lc.opts) opts[k] = v;
+    j["Config"] = std::move(opts);
+    return j;
+}
+
 Json::Value toJson(const RestartPolicy& rp)
 {
     Json::Value j(Json::objectValue);
@@ -176,6 +186,9 @@ Json::Value toJson(const ContainerCreateSpec& s)
     if (s.memoryBytes)   host["Memory"]       = static_cast<Json::Int64>(*s.memoryBytes);
     if (s.cpuShares)     host["CpuShares"]    = static_cast<Json::Int64>(*s.cpuShares);
     if (s.autoRemove)    host["AutoRemove"]   = *s.autoRemove;
+    if (s.logConfig && !s.logConfig->driver.empty()) {
+        host["LogConfig"] = toJson(*s.logConfig);
+    }
 
     if (!s.capDrop.empty()) {
         Json::Value caps(Json::arrayValue);

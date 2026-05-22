@@ -200,6 +200,14 @@ struct ServiceDeps {
     // will drift).
     std::string controllerInternalUrl{"http://127.0.0.1:8080"};
 
+    // Container log capping (M1 disk-exhaustion fix).
+    // Emitted as HostConfig.LogConfig on every spawned ACC instance
+    // container. json-file driver with these limits bounds the container
+    // stdout/stderr on the host filesystem. Defaults match the
+    // ControllerConfig defaults; main.cpp overwrites from config.
+    std::string containerLogMaxSize{"10m"};   // maps to CONTROLLER_LOG_MAX_SIZE
+    std::string containerLogMaxFiles{"3"};    // maps to CONTROLLER_LOG_MAX_FILES
+
     // Clock function (epoch-second now). Defaults to system clock; tests
     // pin to a known value for deterministic created_at / updated_at.
     std::function<std::int64_t()> now;
@@ -287,7 +295,9 @@ private:
     std::uint16_t                 udpPort,
     std::uint16_t                 tcpPort,
     const std::filesystem::path&  configDir,
-    const std::filesystem::path&  accBinaryHostPath);
+    const std::filesystem::path&  accBinaryHostPath,
+    std::string_view              logMaxSize  = "10m",
+    std::string_view              logMaxFiles = "3");
 
 // Generate a fresh 128-bit UUID (version 4) as a lowercase hex string with
 // dashes (8-4-4-4-12). Uses OpenSSL RAND_bytes for entropy.

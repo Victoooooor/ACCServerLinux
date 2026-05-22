@@ -165,6 +165,14 @@ ControllerConfig loadConfigFromEnv()
         c.controllerInternalUrl = trim(std::move(v));
     }
 
+    // Container log capping (M1 disk-exhaustion fix).
+    if (auto v = env("CONTROLLER_LOG_MAX_SIZE"); !v.empty()) {
+        c.containerLogMaxSize = trim(std::move(v));
+    }
+    if (auto v = env("CONTROLLER_LOG_MAX_FILES"); !v.empty()) {
+        c.containerLogMaxFiles = trim(std::move(v));
+    }
+
     // Cookie hardening defaults:
     //   1. Explicit override via CONTROLLER_SECURE_COOKIE wins.
     //   2. CONTROLLER_PUBLIC_BASE_URL=http://... → Secure=false (HTTP only;

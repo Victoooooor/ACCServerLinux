@@ -58,8 +58,14 @@ std::string portsLabel(std::uint16_t udp, std::uint16_t tcp)
 
 }  // namespace
 
-SidecarManager::SidecarManager(acc::docker::Client& docker, std::string imageRef)
-    : docker_(docker), imageRef_(std::move(imageRef))
+SidecarManager::SidecarManager(acc::docker::Client& docker,
+                               std::string          imageRef,
+                               std::string          logMaxSize,
+                               std::string          logMaxFiles)
+    : docker_(docker)
+    , imageRef_(std::move(imageRef))
+    , logMaxSize_(std::move(logMaxSize))
+    , logMaxFiles_(std::move(logMaxFiles))
 {
 }
 
@@ -188,6 +194,15 @@ acc::docker::ContainerCreateSpec SidecarManager::buildSpec(
     // reconciles on startup, but this avoids a wake-the-server gap.
     spec.restartPolicy =
         acc::docker::RestartPolicy{"unless-stopped", /*maximumRetryCount=*/0};
+
+    // Disk-exhaustion guard (M1): cap sidecar stdout/stderr log files.
+    if (!logMaxSize_.empty() || !logMaxFiles_.empty()) {
+        acc::docker::ContainerLogConfig lc;
+        lc.driver = "json-file";
+        if (!logMaxSize_.empty())  lc.opts.emplace_back("max-size",  logMaxSize_);
+        if (!logMaxFiles_.empty()) lc.opts.emplace_back("max-file",  logMaxFiles_);
+        spec.logConfig = std::move(lc);
+    }
 
     return spec;
 }

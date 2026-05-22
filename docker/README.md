@@ -70,6 +70,17 @@ A non-technical user only needs:
   HTTPS to work in browsers anyway.
 * **`no-new-privileges`** is set on both services; the socket-proxy runs
   `read_only: true` with a `tmpfs` `/tmp`.
+* **Disk exhaustion guard (M1).** The controller sets
+  `HostConfig.LogConfig { "Type": "json-file", "Config": { "max-size": "10m",
+  "max-file": "3" } }` on every spawned container (ACC instance and lazytainer
+  sidecar), bounding their stdout/stderr log growth to ~30 MiB per container.
+  Tune via `CONTROLLER_LOG_MAX_SIZE` and `CONTROLLER_LOG_MAX_FILES` env vars.
+  **Additionally**, `$ACC_CFG_HOST_PATH` (env `CONTROLLER_ACC_CFG_ROOT`)
+  should be on a **quota’d or size-limited filesystem**: `accServer.exe` writes
+  its own logs and race-result JSON files directly into the per-instance bind
+  mount, unbounded, and the controller cannot cap that through the Docker API.
+  A dedicated `ext4` volume with a size limit (or a per-user filesystem quota)
+  is the complementary safeguard.  See `docs/audit-security-selfhosted.md §M1`.
 
 ---
 

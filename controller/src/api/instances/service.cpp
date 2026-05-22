@@ -208,7 +208,9 @@ acc::docker::ContainerCreateSpec buildAccContainerSpec(
     std::uint16_t         udpPort,
     std::uint16_t         tcpPort,
     const fs::path&       configDir,
-    const fs::path&       accBinaryHostPath)
+    const fs::path&       accBinaryHostPath,
+    std::string_view      logMaxSize,
+    std::string_view      logMaxFiles)
 {
     acc::docker::ContainerCreateSpec spec;
     spec.image = std::string{accImage};
@@ -258,6 +260,18 @@ acc::docker::ContainerCreateSpec buildAccContainerSpec(
     // and re-add nothing. no-new-privileges blocks setuid escalation paths.
     spec.capDrop    = {"ALL"};
     spec.securityOpt = {"no-new-privileges:true"};
+
+    // Disk-exhaustion guard (M1): cap container stdout/stderr log files.
+    // The per-instance cfg dir is RW-mounted and accServer writes logs /
+    // results there too — put $ACC_CFG_HOST_PATH on a quota'd filesystem
+    // as a complementary safeguard (see docs/audit-security-selfhosted.md).
+    if (!logMaxSize.empty() || !logMaxFiles.empty()) {
+        acc::docker::ContainerLogConfig lc;
+        lc.driver = "json-file";
+        if (!logMaxSize.empty())  lc.opts.emplace_back("max-size",  std::string{logMaxSize});
+        if (!logMaxFiles.empty()) lc.opts.emplace_back("max-file",  std::string{logMaxFiles});
+        spec.logConfig = std::move(lc);
+    }
 
     return spec;
 }
@@ -394,7 +408,9 @@ drogon::Task<InstanceDetail> InstanceService::create(
         try {
             const auto spec = buildAccContainerSpec(
                 id, deps_.accImage, udpPort, tcpPort, cfgDir,
-                deps_.accBinaryHostPath);
+                deps_.accBinaryHostPath,
+                deps_.containerLogMaxSize,
+                deps_.containerLogMaxFiles);
             auto inspect = co_await deps_.docker->createContainer(spec);
             containerId = inspect.id;
             if (containerId.empty()) {

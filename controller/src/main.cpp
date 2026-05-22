@@ -162,7 +162,10 @@ int main(int /*argc*/, char* /*argv*/[])
     acc::docker::Client dockerClient(
         acc::docker::Client::Config{.baseUrl = cfg.dockerApiUrl});
 
-    acc::lazytainer::SidecarManager sidecar(dockerClient);
+    acc::lazytainer::SidecarManager sidecar(dockerClient,
+                                           /*imageRef=*/"acc-lazytainer:latest",
+                                           cfg.containerLogMaxSize,
+                                           cfg.containerLogMaxFiles);
 
     acc::ws::BusRegistry busRegistry;
 
@@ -185,13 +188,15 @@ int main(int /*argc*/, char* /*argv*/[])
         };
 
     acc::api::instances::ServiceDeps svcDeps;
-    svcDeps.connectionFactory  = connectionFactory;
-    svcDeps.docker             = dockerAdapter.get();
-    svcDeps.sidecar            = sidecarAdapter.get();
-    svcDeps.configRoot         = cfg.accCfgRoot;
-    svcDeps.accBinaryHostPath  = cfg.accBinaryPath;
-    svcDeps.hostNetInterface     = cfg.hostNetInterface;
+    svcDeps.connectionFactory     = connectionFactory;
+    svcDeps.docker                = dockerAdapter.get();
+    svcDeps.sidecar               = sidecarAdapter.get();
+    svcDeps.configRoot            = cfg.accCfgRoot;
+    svcDeps.accBinaryHostPath     = cfg.accBinaryPath;
+    svcDeps.hostNetInterface      = cfg.hostNetInterface;
     svcDeps.controllerInternalUrl = cfg.controllerInternalUrl;
+    svcDeps.containerLogMaxSize   = cfg.containerLogMaxSize;
+    svcDeps.containerLogMaxFiles  = cfg.containerLogMaxFiles;
     acc::api::instances::InstanceService instanceService{std::move(svcDeps)};
 
     // ---- 5. Route registration ------------------------------------------

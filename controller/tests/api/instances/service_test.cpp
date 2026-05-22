@@ -952,22 +952,26 @@ TEST(InstanceServiceFreeHelpers, GenerateInstanceUuidIsUnique)
     EXPECT_EQ(a[14], '4');
 }
 
-TEST(InstanceServiceFreeHelpers, BuildAccContainerSpecCarriesLazytainerLabel)
+TEST(InstanceServiceFreeHelpers, BuildAccContainerSpecCarriesInstanceIdLabel)
 {
+    // lazytainer.group label is gone; acc.controller.instance_id replaces it
+    // as the sole discovery label for docker-ps filter (gotcha #10).
     auto spec = buildAccContainerSpec(
         "abc-id", "test-image:1", 9231, 9232,
         fs::path{"/tmp/cfg"}, fs::path{});
-    auto it = spec.labels.find("lazytainer.group");
-    ASSERT_NE(it, spec.labels.end());
-    EXPECT_EQ(it->second, "abc-id");
+    EXPECT_EQ(spec.labels.count("lazytainer.group"), 0u)
+        << "lazytainer.group must not be set on bridged instances";
+    ASSERT_EQ(spec.labels.count("acc.controller.instance_id"), 1u);
+    EXPECT_EQ(spec.labels.at("acc.controller.instance_id"), "abc-id");
 }
 
-TEST(InstanceServiceFreeHelpers, BuildAccContainerSpecHostNetwork)
+TEST(InstanceServiceFreeHelpers, BuildAccContainerSpecBridgedNetwork)
 {
+    // Instances run on the acc-instances bridge, not host-net.
     auto spec = buildAccContainerSpec(
         "id", "img", 9231, 9232, fs::path{"/cfg"}, fs::path{});
     ASSERT_TRUE(spec.networkMode.has_value());
-    EXPECT_EQ(*spec.networkMode, "host");
+    EXPECT_EQ(*spec.networkMode, "acc-instances");
 }
 
 TEST(InstanceServiceFreeHelpers, BuildAccContainerSpecMountsConfigDirRW)
@@ -1062,4 +1066,89 @@ TEST_F(InstanceServiceTest, CreatePassesResourceLimitsToDockerSpec)
 
     ASSERT_TRUE(spec.pidsLimit.has_value());
     EXPECT_EQ(*spec.pidsLimit, 256LL);
+}
+
+// =========================================================================
+// Task 7 — bridge networking (de-host-net)
+// =========================================================================
+
+// buildAccContainerSpec must use the instance network name (not "host"),
+// and must set exposedPorts for docker-ps visibility, but must NOT set
+// host portBindings on the instance (the wake-proxy sidecar publishes those).
+TEST(InstanceServiceFreeHelpers, BuildAccContainerSpecBridgedNotHostNet)
+{
+    auto spec = buildAccContainerSpec(
+        "uuid-1", "acc-server-wine:latest", 9231, 9232,
+        fs::path{"/srv/acc/cfg/uuid-1"}, fs::path{"/srv/acc/binary"},
+        0, 0, 0, "", "", false,
+        "acc-instances");
+    ASSERT_TRUE(spec.networkMode.has_value());
+    EXPECT_NE(*spec.networkMode, "host")
+        << "instance must NOT use host networking (C1 security fix)";
+    EXPECT_EQ(*spec.networkMode, "acc-instances");
+}
+
+TEST(InstanceServiceFreeHelpers, BuildAccContainerSpecExposedPortsSetNoHostBindings)
+{
+    auto spec = buildAccContainerSpec(
+        "uuid-1", "acc-server-wine:latest", 9231, 9232,
+        fs::path{"/srv/acc/cfg/uuid-1"}, fs::path{},
+        0, 0, 0, "", "", false,
+        "acc-instances");
+
+    // exposedPorts must be set (docker ps visibility for operator).
+    bool hasUdp = false, hasTcp = false;
+    for (const auto& p : spec.exposedPorts) {
+        if (p.port == 9231 && p.proto == "udp") hasUdp = true;
+        if (p.port == 9232 && p.proto == "tcp") hasTcp = true;
+    }
+    EXPECT_TRUE(hasUdp) << "exposedPorts must include UDP game port";
+    EXPECT_TRUE(hasTcp) << "exposedPorts must include TCP game port";
+
+    // Instance must NOT publish on the host — the wake-proxy sidecar owns
+    // the host publish (Task 8 / design §5).
+    EXPECT_TRUE(spec.portBindings.empty())
+        << "instance must have no host portBindings (proxy publishes)";
+}
+
+TEST(InstanceServiceFreeHelpers, BuildAccContainerSpecDropsLazytainerGroupLabel)
+{
+    // The lazytainer.group label is not needed for wake-proxy discovery
+    // (the proxy uses Docker DNS name, not label scanning). Dropping it
+    // also removes a subtle self-pause bug. Keep acc.controller.instance_id.
+    auto spec = buildAccContainerSpec(
+        "abc-id", "test-image:1", 9231, 9232,
+        fs::path{"/tmp/cfg"}, fs::path{},
+        0, 0, 0, "", "", false,
+        "acc-instances");
+
+    EXPECT_EQ(spec.labels.count("lazytainer.group"), 0u)
+        << "lazytainer.group label must not appear on bridged instances";
+    ASSERT_EQ(spec.labels.count("acc.controller.instance_id"), 1u)
+        << "acc.controller.instance_id must still be present (docker ps filter)";
+    EXPECT_EQ(spec.labels.at("acc.controller.instance_id"), "abc-id");
+}
+
+// Default network is "acc-instances" when no explicit network is supplied.
+TEST(InstanceServiceFreeHelpers, BuildAccContainerSpecDefaultNetworkIsAccInstances)
+{
+    // No instanceNetwork argument — should default to "acc-instances".
+    auto spec = buildAccContainerSpec(
+        "id", "img", 9231, 9232, fs::path{"/cfg"}, fs::path{});
+    ASSERT_TRUE(spec.networkMode.has_value());
+    EXPECT_EQ(*spec.networkMode, "acc-instances");
+}
+
+// ServiceDeps.instanceNetwork flows through to the container spec.
+TEST_F(InstanceServiceTest, CreatePassesInstanceNetworkToDockerSpec)
+{
+    deps_.instanceNetwork = "my-custom-net";
+    service_ = std::make_unique<InstanceService>(deps_);
+
+    drogon::sync_wait(service_->create(makeRequest("net-test"), ownerId_));
+
+    ASSERT_TRUE(fake_docker_->lastCreateSpec.has_value());
+    const auto& spec = *fake_docker_->lastCreateSpec;
+    ASSERT_TRUE(spec.networkMode.has_value());
+    EXPECT_EQ(*spec.networkMode, "my-custom-net");
 }

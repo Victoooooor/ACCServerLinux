@@ -233,6 +233,13 @@ struct ServiceDeps {
     // ReadonlyRootfs + tmpfs for Wine-writable paths. Defaults to false until
     // validated in the Wine image. See config.hpp for the full rationale.
     bool instanceReadonlyRootfs{false};
+
+    // Docker bridge network name for ACC instance containers.
+    // Instances are connected to this network instead of running with
+    // --network=host. The wake-proxy sidecar joins the same network and
+    // forwards traffic to the instance by Docker-DNS name. Matches
+    // CONTROLLER_INSTANCE_NETWORK env var (default "acc-instances").
+    std::string instanceNetwork{"acc-instances"};
 };
 
 // ---------------------------------------------------------------------------
@@ -315,6 +322,11 @@ private:
 // `readonlyRootfs` gates M5 hardening: when true, ReadonlyRootfs=true is set
 // on HostConfig and explicit tmpfs entries are added for paths Wine must write
 // at runtime. Defaults to false; only enable after runtime validation.
+//
+// `instanceNetwork`: Docker bridge network name (default "acc-instances").
+// The instance connects to this bridge rather than running host-net; the
+// wake-proxy sidecar joins the same network and reaches the instance by
+// Docker-DNS name. No host portBindings on the instance (proxy publishes).
 [[nodiscard]] acc::docker::ContainerCreateSpec buildAccContainerSpec(
     std::string_view              instanceId,
     std::string_view              accImage,
@@ -322,12 +334,13 @@ private:
     std::uint16_t                 tcpPort,
     const std::filesystem::path&  configDir,
     const std::filesystem::path&  accBinaryHostPath,
-    std::int64_t                  memoryBytes  = 2LL * 1024 * 1024 * 1024,
-    std::int64_t                  nanoCpus     = 2'000'000'000LL,
-    std::int64_t                  pidsLimit    = 512,
-    std::string_view              logMaxSize  = "10m",
-    std::string_view              logMaxFiles = "3",
-    bool                          readonlyRootfs = false);
+    std::int64_t                  memoryBytes     = 2LL * 1024 * 1024 * 1024,
+    std::int64_t                  nanoCpus        = 2'000'000'000LL,
+    std::int64_t                  pidsLimit       = 512,
+    std::string_view              logMaxSize      = "10m",
+    std::string_view              logMaxFiles     = "3",
+    bool                          readonlyRootfs  = false,
+    std::string_view              instanceNetwork = "acc-instances");
 
 // Generate a fresh 128-bit UUID (version 4) as a lowercase hex string with
 // dashes (8-4-4-4-12). Uses OpenSSL RAND_bytes for entropy.

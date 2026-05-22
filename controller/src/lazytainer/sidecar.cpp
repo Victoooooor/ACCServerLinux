@@ -162,11 +162,11 @@ acc::docker::ContainerCreateSpec SidecarManager::buildSpec(
         spec.logConfig = std::move(lc);
     }
 
-    // M5 hardening: lazytainer is stateless — it persists nothing to disk
-    // and carries no mutable configuration on the rootfs. Lock the rootfs
-    // read-only unconditionally. The only writable path the upstream Go
-    // binary may need is /tmp (scratch for Go runtime + haproxy-style
-    // temporary files, if any). A small tmpfs there is sufficient.
+    // M5 hardening: the wake-proxy is stateless — it persists nothing to
+    // disk and carries no mutable configuration on the rootfs. Lock the
+    // rootfs read-only unconditionally. The only writable path the Go
+    // binary may need is /tmp (scratch for Go runtime + temporary files,
+    // if any). A small tmpfs there is sufficient.
     spec.readonlyRootfs = true;
     spec.tmpfs = {{"/tmp", "size=32m,mode=1777"}};
 
@@ -207,10 +207,10 @@ drogon::Task<std::string> SidecarManager::recreate(
 
 drogon::Task<void> SidecarManager::destroy(std::string_view sidecarId)
 {
-    // Best-effort stop with a 5-second grace — lazytainer's main loop
-    // checks the signal channel every second so this is comfortably
-    // generous. A missing container (404) is treated as success because
-    // the caller's goal state ("gone") is already true.
+    // Best-effort stop with a 5-second grace — the wake-proxy is a static
+    // Go binary that responds to SIGTERM promptly; 5s is generous headroom.
+    // A missing container (404) is treated as success because the caller's
+    // goal state ("gone") is already true.
     try {
         co_await docker_.stopContainer(sidecarId, std::chrono::seconds{5});
     } catch (const acc::docker::DockerNotFound&) {

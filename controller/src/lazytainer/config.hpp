@@ -1,17 +1,22 @@
 // SPDX-License-Identifier: MIT
 //
-// Configuration struct for a single lazytainer sidecar.
+// Configuration struct for a single wake-proxy sidecar (SidecarConfig).
 //
-// See docs/architecture.md "Lazytainer integration": the controller spawns
-// one sidecar container per ACC instance to watch UDP/TCP packet counts on
-// the host interface and pause/unpause the paired ACC container when idle.
+// See docs/architecture.md "Wake-proxy integration": the controller spawns
+// one sidecar container per ACC instance. The sidecar is the UDP/TCP
+// wake-proxy: it joins the acc-instances bridge, publishes host ports, and
+// forwards game traffic to the paired ACC container by Docker-DNS name
+// (acc-instance-<instanceId>). When idle traffic drops below the threshold
+// for inactiveTimeout seconds the proxy fires the controller's token-gated
+// HTTP pause callback; incoming traffic fires the wake callback.
 //
-// Field semantics map 1:1 to lazytainer's container labels — see
-// sidecar.cpp::buildSpec for how each value becomes
-// `lazytainer.group.<instanceId>.<knob>`.
+// The proxy locates its target by Docker-DNS name on the shared bridge —
+// there are no lazytainer.group.* labels and no label scanning. See
+// sidecar.cpp::buildSpec for how each field is mapped to env vars passed
+// to the proxy container.
 //
-// All defaults are taken from architecture.md / the upstream lazytainer
-// README. Override per-instance where the user has tuned them in the UI.
+// All defaults are taken from architecture.md. Override per-instance where
+// the user has tuned them in the UI.
 
 #pragma once
 
@@ -23,33 +28,29 @@ namespace acc::lazytainer {
 
 struct SidecarConfig {
     // UUID of the owning ACC instance — used to derive the sidecar's
-    // container name (lazytainer-<instanceId>) and the lazytainer group
-    // label (lazytainer.group=<instanceId>). MUST be unique per instance
-    // so two sidecars never collide on `docker create`.
+    // container name (wake-proxy-<instanceId>) and the Docker-DNS target
+    // name (acc-instance-<instanceId>) the proxy forwards traffic to.
+    // MUST be unique per instance so two sidecars never collide on
+    // `docker create`.
     std::string instanceId;
 
-    // The two host ports lazytainer should watch. They are encoded into
-    // the `lazytainer.group.<id>.ports` label as "udp,tcp" — lazytainer
-    // counts packets on both and treats any traffic on either as "active".
+    // The two host ports the wake-proxy listens on and publishes to the
+    // host. The proxy forwards inbound traffic on these ports to the paired
+    // ACC instance container on the shared bridge, using the same port
+    // numbers on both sides.
     std::uint16_t udpPort{0};
     std::uint16_t tcpPort{0};
 
-    // Docker container id of the ACC instance this sidecar should
-    // pause/unpause. Lazytainer doesn't address it by id directly; it
-    // discovers it through the matching `lazytainer.group=<instanceId>`
-    // label that the ACC instance MUST also carry. This field is captured
-    // here for traceability + future use (e.g. logging "sidecar X manages
-    // container Y") and is not, by itself, emitted as a label.
-    //
-    // Contract: when the controller's instance CRUD code creates the ACC
-    // container, it MUST attach the label `lazytainer.group=<instanceId>`.
-    // Without that label the sidecar will run but find no target and log
-    // a warning on every poll.
+    // Docker container id of the ACC instance this sidecar manages.
+    // The wake-proxy does NOT use this to locate its target — it resolves
+    // the instance by Docker-DNS name (acc-instance-<instanceId>) on the
+    // shared bridge. This field is retained for traceability and future
+    // use (e.g. logging "sidecar X manages container Y") only; it is not
+    // emitted as an env var or label.
     std::string targetContainerId;
 
-    // Network interface lazytainer sniffs packets on. Default `eth0`
-    // matches the typical host-network setup; override for hosts with
-    // multi-NIC routing.
+    // DEAD under wake-proxy (no pcap/poll); retained until the
+    // lazytainer-fork removal task, then delete.
     std::string netInterface{"eth0"};
 
     // Idle window: with zero qualifying traffic for this duration the
@@ -57,9 +58,8 @@ struct SidecarConfig {
     // matches architecture.md's recommended value (1800 seconds).
     std::chrono::seconds inactiveTimeout{std::chrono::minutes{30}};
 
-    // Minimum number of packets per poll interval to be considered
-    // "active". 5 is the lazytainer upstream default — keeps stray
-    // background scans from holding an instance awake.
+    // DEAD under wake-proxy (no pcap/poll); retained until the
+    // lazytainer-fork removal task, then delete.
     int minPacketThreshold{5};
 
     // Optional callback URLs the patched lazytainer fork POSTs to
@@ -100,16 +100,8 @@ struct SidecarConfig {
     // CONTROLLER_INSTANCE_NETWORK via ServiceDeps::instanceNetwork.
     std::string network{"acc-instances"};
 
-    // How often lazytainer samples the packet counters. This is the
-    // upper bound on wake-from-paused latency: a driver's join packet
-    // hits eno2, but the unpause() doesn't fire until the next poll.
-    //
-    // ACC client's connect timeout is ~10-15s. Default 5s gives a
-    // comfortable margin so the FIRST connect attempt succeeds without
-    // the driver seeing "server timed out" — they hit "Join", brief
-    // wait, race. Higher value = lower CPU on dense hosts but worse
-    // first-connect UX. UI exposes this so per-instance tuning is
-    // possible.
+    // DEAD under wake-proxy (no pcap/poll); retained until the
+    // lazytainer-fork removal task, then delete.
     std::chrono::seconds pollRate{std::chrono::seconds{5}};
 };
 

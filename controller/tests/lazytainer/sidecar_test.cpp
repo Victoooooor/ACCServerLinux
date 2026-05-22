@@ -466,11 +466,13 @@ TEST(SidecarBuildSpecTest, IsWakeProxyNotLazytainer)
 
     bool hasUpstream = false, hasDockerHost = false;
     for (const auto& e : spec.env) {
-        if (e.rfind("PROXY_UPSTREAM_HOST=acc-instance-", 0) == 0) hasUpstream = true;
-        if (e.rfind("DOCKER_HOST=", 0) == 0)                       hasDockerHost = true;
+        if (e == "PROXY_UPSTREAM_HOST=acc-instance-11111111-2222-3333-4444-555555555555")
+            hasUpstream = true;
+        if (e.rfind("DOCKER_HOST=", 0) == 0)
+            hasDockerHost = true;
     }
     EXPECT_TRUE(hasUpstream)
-        << "env must carry PROXY_UPSTREAM_HOST=acc-instance-<id>";
+        << "env must carry PROXY_UPSTREAM_HOST=acc-instance-<full instanceId>";
     EXPECT_FALSE(hasDockerHost)
         << "wake-proxy needs NO Docker access — DOCKER_HOST must be absent";
 }
@@ -498,10 +500,26 @@ TEST(SidecarBuildSpecTest, WakeProxyPublishesUdpAndTcpPorts)
     // Both ports must appear in portBindings (host publish).
     acc::docker::ContainerPort udpKey{9233, "udp"};
     acc::docker::ContainerPort tcpKey{9234, "tcp"};
-    EXPECT_NE(spec.portBindings.find(udpKey), spec.portBindings.end())
+    auto udpIt = spec.portBindings.find(udpKey);
+    auto tcpIt = spec.portBindings.find(tcpKey);
+    ASSERT_NE(udpIt, spec.portBindings.end())
         << "wake-proxy must publish UDP game port on host";
-    EXPECT_NE(spec.portBindings.find(tcpKey), spec.portBindings.end())
+    ASSERT_NE(tcpIt, spec.portBindings.end())
         << "wake-proxy must publish TCP game port on host";
+
+    // Binding values: host port must match and hostIp must be empty
+    // (bind on all interfaces — 0.0.0.0).
+    ASSERT_FALSE(udpIt->second.empty()) << "UDP binding list must not be empty";
+    EXPECT_EQ(udpIt->second[0].hostPort, "9233")
+        << "UDP binding hostPort must equal the configured udpPort";
+    EXPECT_EQ(udpIt->second[0].hostIp, "")
+        << "UDP binding hostIp must be empty (bind on all interfaces)";
+
+    ASSERT_FALSE(tcpIt->second.empty()) << "TCP binding list must not be empty";
+    EXPECT_EQ(tcpIt->second[0].hostPort, "9234")
+        << "TCP binding hostPort must equal the configured tcpPort";
+    EXPECT_EQ(tcpIt->second[0].hostIp, "")
+        << "TCP binding hostIp must be empty (bind on all interfaces)";
 }
 
 TEST(SidecarBuildSpecTest, WakeProxyEnvCarriesProxyKnobs)
@@ -541,8 +559,8 @@ TEST(SidecarBuildSpecTest, WakeProxyEnvCarriesProxyKnobs)
         << "env must carry PROXY_UPSTREAM_TCP";
     EXPECT_TRUE(hasEnv("PROXY_IDLE_TIMEOUT=600"))
         << "env must carry PROXY_IDLE_TIMEOUT in seconds";
-    EXPECT_TRUE(envStartsWith("PROXY_UPSTREAM_HOST=acc-instance-"))
-        << "env must carry PROXY_UPSTREAM_HOST=acc-instance-<id>";
+    EXPECT_TRUE(hasEnv("PROXY_UPSTREAM_HOST=acc-instance-11111111-2222-3333-4444-555555555555"))
+        << "env must carry PROXY_UPSTREAM_HOST=acc-instance-<full instanceId>";
     // Existing callback env reused (controller already emits them).
     EXPECT_TRUE(envStartsWith("LAZYTAINER_PAUSE_CALLBACK_URL="))
         << "env must carry LAZYTAINER_PAUSE_CALLBACK_URL";

@@ -492,7 +492,7 @@ drogon::Task<InstanceDetail> InstanceService::create(
             scfg.udpPort           = udpPort;
             scfg.tcpPort           = tcpPort;
             scfg.targetContainerId = containerId;
-            scfg.netInterface      = deps_.hostNetInterface;
+            scfg.netInterface      = deps_.hostNetInterface;  // dead under wake-proxy (see config.hpp)
             scfg.network           = deps_.instanceNetwork;
             if (!deps_.controllerInternalUrl.empty()) {
                 // Loopback callback path — sidecar POSTs us instead of
@@ -512,7 +512,7 @@ drogon::Task<InstanceDetail> InstanceService::create(
                     std::chrono::seconds{*req.idleTimeoutSeconds};
             }
             if (req.pollRateSeconds.has_value()) {
-                scfg.pollRate =
+                scfg.pollRate =  // dead under wake-proxy (see config.hpp)
                     std::chrono::seconds{*req.pollRateSeconds};
             }
             sidecarId = co_await deps_.sidecar->spawn(scfg);

@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MIT
 //
-// Lazytainer sidecar lifecycle manager.
+// Wake-proxy sidecar lifecycle manager.
 //
 // One SidecarManager talks to one acc::docker::Client and orchestrates the
-// `lazytainer-<instanceId>` containers paired with each ACC server. The
+// `wake-proxy-<instanceId>` containers paired with each ACC server. The
 // manager owns:
-//   * Building the ContainerCreateSpec (labels + caps + mounts) that
-//     turns vanilla lazytainer into the per-instance watchdog architecture.md
-//     describes.
+//   * Building the ContainerCreateSpec (env + caps + network + mounts) that
+//     configures the wake-proxy as the per-instance UDP/TCP forwarder
+//     architecture.md describes.
 //   * spawn / recreate / destroy, all returning drogon::Task so they
 //     compose with the rest of the controller's async machinery.
 //   * isRunning probe for callers that want to refuse to update an
@@ -92,8 +92,9 @@ public:
     drogon::Task<void> destroy(std::string_view sidecarId);
 
     // True iff the sidecar container's state is "running" (not paused,
-    // not exited). A paused sidecar would be a bug — lazytainer is the
-    // pauser, never the pausee — so we treat any non-running state as
+    // not exited). A paused sidecar would be a bug — the wake-proxy is
+    // neither paused by nor pauses itself; only the paired ACC instance
+    // container is ever paused. We treat any non-running sidecar state as
     // "unhealthy" for the manager's purposes.
     drogon::Task<bool> isRunning(std::string_view sidecarId);
 

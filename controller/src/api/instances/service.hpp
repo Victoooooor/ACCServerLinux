@@ -210,6 +210,14 @@ struct ServiceDeps {
     int64_t instanceNanoCpus{2'000'000'000LL};               // 2 CPUs
     int64_t instancePidsLimit{512};
 
+    // Container log capping (M1 disk-exhaustion fix).
+    // Emitted as HostConfig.LogConfig on every spawned ACC instance
+    // container. json-file driver with these limits bounds the container
+    // stdout/stderr on the host filesystem. Defaults match the
+    // ControllerConfig defaults; main.cpp overwrites from config.
+    std::string containerLogMaxSize{"10m"};   // maps to CONTROLLER_LOG_MAX_SIZE
+    std::string containerLogMaxFiles{"3"};    // maps to CONTROLLER_LOG_MAX_FILES
+
     // Clock function (epoch-second now). Defaults to system clock; tests
     // pin to a known value for deterministic created_at / updated_at.
     std::function<std::int64_t()> now;
@@ -300,7 +308,9 @@ private:
     const std::filesystem::path&  accBinaryHostPath,
     std::int64_t                  memoryBytes  = 2LL * 1024 * 1024 * 1024,
     std::int64_t                  nanoCpus     = 2'000'000'000LL,
-    std::int64_t                  pidsLimit    = 512);
+    std::int64_t                  pidsLimit    = 512,
+    std::string_view              logMaxSize  = "10m",
+    std::string_view              logMaxFiles = "3");
 
 // Generate a fresh 128-bit UUID (version 4) as a lowercase hex string with
 // dashes (8-4-4-4-12). Uses OpenSSL RAND_bytes for entropy.

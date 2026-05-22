@@ -103,6 +103,21 @@ struct ControllerConfig {
     // Passed as HostConfig.PidsLimit.
     int64_t instancePidsLimit{512};
 
+    // ---- Container log capping (M1 disk-exhaustion fix) ----------------
+    // Controls the json-file logging driver limits emitted in HostConfig.
+    // LogConfig for every spawned container (ACC instance + lazytainer
+    // sidecar).  These bound container stdout/stderr log growth on the
+    // host and are the programmatic half of the M1 fix; the other half
+    // is putting $ACC_CFG_HOST_PATH on a quota'd filesystem (the bind
+    // mount is RW and accServer writes logs/results there unbounded).
+    //
+    // CONTROLLER_LOG_MAX_SIZE  — json-file max-size option, e.g. "10m".
+    //   Accepts any value Docker's json-file driver accepts.
+    // CONTROLLER_LOG_MAX_FILES — json-file max-file option (string so
+    //   the daemon receives the exact value it expects, e.g. "3").
+    std::string containerLogMaxSize{"10m"};  // CONTROLLER_LOG_MAX_SIZE
+    std::string containerLogMaxFiles{"3"};   // CONTROLLER_LOG_MAX_FILES
+
     // ---- Cookie hardening ----------------------------------------------
     // If true, auth/endpoints sets the `Secure` attribute on the session
     // cookie. We default to false ONLY when the listener is bound to

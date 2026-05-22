@@ -69,6 +69,24 @@ struct ContainerPortHash {
     }
 };
 
+// ---------- Log config ----------
+
+// Mirrors Docker Engine API HostConfig.LogConfig.
+// driver: logging driver name ("json-file", "local", "none", …).
+// opts:   driver-specific options as key/value pairs
+//         (e.g. {{"max-size","10m"},{"max-file","3"}}).
+//
+// When driver is empty the daemon's default logging driver is used; when
+// set, opts is passed as the Config object inside LogConfig. Both fields
+// are optional so unset-in-DTO == "leave daemon default" (no key emitted).
+struct ContainerLogConfig {
+    std::string                                  driver;  // e.g. "json-file"
+    std::vector<std::pair<std::string,std::string>> opts; // key/value pairs
+
+    friend bool operator==(const ContainerLogConfig&,
+                           const ContainerLogConfig&) = default;
+};
+
 // ---------- Volume mount ----------
 
 // Single entry of HostConfig.Mounts. We use the modern Mounts API rather
@@ -153,6 +171,12 @@ struct ContainerCreateSpec {
 
     // AutoRemove == --rm
     std::optional<bool>                         autoRemove;
+
+    // Container-level log driver + options. When set, emitted as
+    // HostConfig.LogConfig { "Type": driver, "Config": {opts} }.
+    // Absent/empty driver == let the daemon use its default (safe default).
+    // Set to json-file + {max-size, max-file} to bound disk usage (M1).
+    std::optional<ContainerLogConfig>           logConfig;
 
     friend bool operator==(const ContainerCreateSpec&,
                            const ContainerCreateSpec&) = default;

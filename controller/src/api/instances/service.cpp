@@ -211,7 +211,9 @@ acc::docker::ContainerCreateSpec buildAccContainerSpec(
     const fs::path&       accBinaryHostPath,
     std::int64_t          memoryBytes,
     std::int64_t          nanoCpus,
-    std::int64_t          pidsLimit)
+    std::int64_t          pidsLimit,
+    std::string_view      logMaxSize,
+    std::string_view      logMaxFiles)
 {
     acc::docker::ContainerCreateSpec spec;
     spec.image = std::string{accImage};
@@ -268,6 +270,18 @@ acc::docker::ContainerCreateSpec buildAccContainerSpec(
     if (memoryBytes > 0) spec.memoryBytes = memoryBytes;
     if (nanoCpus    > 0) spec.nanoCpus    = nanoCpus;
     if (pidsLimit   > 0) spec.pidsLimit   = pidsLimit;
+
+    // Disk-exhaustion guard (M1): cap container stdout/stderr log files.
+    // The per-instance cfg dir is RW-mounted and accServer writes logs /
+    // results there too — put $ACC_CFG_HOST_PATH on a quota'd filesystem
+    // as a complementary safeguard (see docs/audit-security-selfhosted.md).
+    if (!logMaxSize.empty() || !logMaxFiles.empty()) {
+        acc::docker::ContainerLogConfig lc;
+        lc.driver = "json-file";
+        if (!logMaxSize.empty())  lc.opts.emplace_back("max-size",  std::string{logMaxSize});
+        if (!logMaxFiles.empty()) lc.opts.emplace_back("max-file",  std::string{logMaxFiles});
+        spec.logConfig = std::move(lc);
+    }
 
     return spec;
 }
@@ -407,7 +421,9 @@ drogon::Task<InstanceDetail> InstanceService::create(
                 deps_.accBinaryHostPath,
                 deps_.instanceMemoryBytes,
                 deps_.instanceNanoCpus,
-                deps_.instancePidsLimit);
+                deps_.instancePidsLimit,
+                deps_.containerLogMaxSize,
+                deps_.containerLogMaxFiles);
             auto inspect = co_await deps_.docker->createContainer(spec);
             containerId = inspect.id;
             if (containerId.empty()) {

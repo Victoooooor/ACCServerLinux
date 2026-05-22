@@ -13,8 +13,9 @@
 #                                    are short-lived relative to the controller,
 #                                    have per-instance volumes, and would not
 #                                    benefit from being declared statically.
-#   - lazytainer sidecars          — one is spawned per ACC instance container
-#                                    by the controller and torn down with it.
+#   - udp-wake-proxy sidecars      — one is spawned per ACC instance container
+#                                    by the controller (on the acc-instances
+#                                    bridge) and torn down with it.
 #
 # In short: compose owns the boxes that always run; the controller owns the
 # boxes that come and go. See ../docs/architecture.md for the full picture.
@@ -70,12 +71,14 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     networks:
       - controller-net
-    # Published on loopback so per-instance lazytainer sidecars (which run on
-    # the host network for packet inspection and therefore can't resolve the
-    # `docker-socket-proxy` compose-DNS name) can still reach the proxy via
-    # 127.0.0.1:2375. Not exposed beyond loopback.
-    ports:
-      - "127.0.0.1:2375:2375"
+    # No ports: stanza — the socket-proxy is now internal-only. Only the
+    # controller (on the same controller-net bridge, DNS name
+    # docker-socket-proxy:2375) can reach it. Wake-proxy sidecars run on
+    # acc-instances and call back to the controller by DNS name, so they
+    # never need the socket-proxy at all. Deleting this publish closes
+    # finding C1 at the root: host-net game containers no longer have any
+    # path to 127.0.0.1:2375 (which no longer exists).
+    #
     # read_only: tecnativa/docker-socket-proxy's entrypoint regenerates
     # /usr/local/etc/haproxy/haproxy.cfg from env vars at boot via `sed` against
     # an in-image template.  We overlay that one directory with a tmpfs so the
@@ -147,17 +150,15 @@ services:
       CONTROLLER_LOG_LEVEL: ${CONTROLLER_LOG_LEVEL:-info}
       # --- Auto-pause defaults -------------------------------------------------
       CONTROLLER_IDLE_TIMEOUT_SECONDS: ${CONTROLLER_IDLE_TIMEOUT_SECONDS:-1800}
-      # Name of the host's primary NIC. lazytainer sidecars sniff packet
-      # counters here to drive wake-on-traffic. Most cloud VMs name this
-      # `eth0`; bare-metal hosts often use `eno1` / `enp*`. Find yours with:
-      #   ip route get 8.8.8.8 | awk '/dev/ {print $5; exit}'
-      CONTROLLER_HOST_NETIFACE: ${CONTROLLER_HOST_NETIFACE:-eth0}
-      # Base URL the per-instance lazytainer sidecar POSTs back into
-      # to drive controller-authoritative pause/wake. Sidecar runs on
-      # host network, so 127.0.0.1:<published-port> reaches us via
-      # host loopback. The /api/internal/* handler rejects any non-
-      # loopback peer.
-      CONTROLLER_INTERNAL_URL: ${CONTROLLER_INTERNAL_URL:-http://127.0.0.1:${CONTROLLER_HTTP_PORT:-8080}}
+      # Base URL the per-instance wake-proxy sidecar POSTs back to for
+      # pause/wake callbacks. The proxy runs on the acc-instances bridge;
+      # it resolves the controller by its container_name DNS entry on that
+      # shared bridge (acc-controller) and calls the in-container listen
+      # port 8080 directly. No loopback or host-port needed.
+      # The /api/internal/* handler is token-gated (constant-time compare);
+      # it does NOT require a loopback peer for token-bearing rows — any
+      # peer presenting the correct X-Lazytainer-Token header is accepted.
+      CONTROLLER_INTERNAL_URL: ${CONTROLLER_INTERNAL_URL:-http://acc-controller:8080}
     volumes:
       # SQLite DB lives here. Survives `docker compose down`, dies on `down -v`.
       - controller-db:/var/lib/controller/data
@@ -180,6 +181,7 @@ services:
       - "127.0.0.1:${CONTROLLER_HTTP_PORT:-8080}:8080"
     networks:
       - controller-net
+      - acc-instances   # wake-proxy sidecars live here and call back to us by DNS
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- --tries=1 --timeout=4 http://127.0.0.1:8080/health || exit 1"]
       interval: 30s
@@ -228,3 +230,17 @@ networks:
   controller-net:
     driver: bridge
     name: acc-controller-net
+
+  # Bridge the controller spawns ACC instances and wake-proxy sidecars onto.
+  # Stable name is passed as networkMode in ContainerCreateSpec. The controller
+  # joins this network too so wake-proxy sidecars can call back to it by the
+  # `acc-controller` DNS name (container_name above) without needing host-net
+  # or the socket-proxy address. See docs/architecture.md §"Network model".
+  #
+  # Operator note: set userland-proxy:false in /etc/docker/daemon.json
+  # (see docker/daemon.json.example) so published game ports use kernel DNAT
+  # instead of the docker-proxy userspace hop — this keeps bridged-port
+  # latency equivalent to the old host-net path.
+  acc-instances:
+    driver: bridge
+    name: acc-instances

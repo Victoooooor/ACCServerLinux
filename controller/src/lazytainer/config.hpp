@@ -61,7 +61,7 @@ struct SidecarConfig {
     int minPacketThreshold{5};
 
     // Callback URLs the wake-proxy POSTs to on idle/wake events. The
-    // controller's handler validates the X-Callback-Token header against
+    // controller's handler validates the X-Lazytainer-Token header against
     // `instances.internal_token` for the matching row and 401s on
     // mismatch. The wake-proxy has no Docker socket access; leaving these
     // empty means no callbacks are emitted and DB status will drift.
@@ -73,7 +73,7 @@ struct SidecarConfig {
     std::string pauseCallbackUrl;
     std::string wakeCallbackUrl;
 
-    // Per-instance token the wake-proxy includes in the X-Callback-Token
+    // Per-instance token the wake-proxy includes in the X-Lazytainer-Token
     // header on every callback POST. The controller checks it against
     // `instances.internal_token` and 401s on mismatch. Generated and
     // persisted by InstanceService::create(); rotated when the instance

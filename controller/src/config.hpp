@@ -78,7 +78,7 @@ struct ControllerConfig {
     // Set via CONTROLLER_INTERNAL_URL. The sidecar runs on the
     // acc-instances bridge and resolves the controller by Docker-DNS
     // name; `acc-controller` is the compose service name. The callback
-    // is authenticated by a per-instance token (X-Callback-Token header)
+    // is authenticated by a per-instance token (X-Lazytainer-Token header)
     // accepted from any peer that presents the matching value — the
     // bridge/DNS model replaces the old loopback+source-IP gate.
     //

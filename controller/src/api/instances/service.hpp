@@ -194,7 +194,7 @@ struct ServiceDeps {
     // Base URL the wake-proxy sidecar POSTs pause/wake callbacks to.
     // The sidecar is bridged (acc-instances network) and resolves the
     // controller by Docker-DNS name. Callbacks are authenticated by a
-    // per-instance token (X-Callback-Token) accepted from any peer
+    // per-instance token (X-Lazytainer-Token) accepted from any peer
     // that presents the matching value — the bridge/DNS model replaces
     // the old loopback + source-IP gate.
     //

@@ -419,32 +419,35 @@ api_delete_instance() {
 
 verify_container_exists() {
     local count
-    count="$(docker ps -a --filter "label=acc.controller.instance_id=${INSTANCE_ID}" --format '{{.ID}}' | wc -l)"
-    [[ "$count" == "1" ]] || { echo "expected 1 container, found $count"; return 1; }
+    # Match the instance container by name. The wake-proxy sidecar shares the
+    # acc.controller.instance_id label, so a label filter would return 2.
+    count="$(docker ps -a --filter "name=acc-instance-${INSTANCE_ID}" --format '{{.ID}}' | wc -l)"
+    [[ "$count" == "1" ]] || { echo "expected 1 instance container, found $count"; return 1; }
 }
 
 verify_sidecar_exists() {
     local count
-    count="$(docker ps -a --filter "name=lazytainer-${INSTANCE_ID}" --format '{{.ID}}' | wc -l)"
-    [[ "$count" -ge "1" ]] || { echo "expected sidecar, found $count"; return 1; }
+    count="$(docker ps -a --filter "name=wake-proxy-${INSTANCE_ID}" --format '{{.ID}}' | wc -l)"
+    [[ "$count" -ge "1" ]] || { echo "expected wake-proxy sidecar, found $count"; return 1; }
 }
 
 verify_container_paused() {
     local state
-    state="$(docker ps -a --filter "label=acc.controller.instance_id=${INSTANCE_ID}" --format '{{.Status}}' | head -n1)"
-    [[ "$state" == *"Paused"* ]] || { echo "container not paused: '$state'"; return 1; }
+    state="$(docker ps -a --filter "name=acc-instance-${INSTANCE_ID}" --format '{{.Status}}' | head -n1)"
+    [[ "$state" == *"Paused"* ]] || { echo "instance not paused: '$state'"; return 1; }
 }
 
 verify_container_running() {
     local state
-    state="$(docker ps -a --filter "label=acc.controller.instance_id=${INSTANCE_ID}" --format '{{.Status}}' | head -n1)"
-    [[ "$state" == Up* ]] || { echo "container not running: '$state'"; return 1; }
+    state="$(docker ps -a --filter "name=acc-instance-${INSTANCE_ID}" --format '{{.Status}}' | head -n1)"
+    [[ "$state" == Up* ]] || { echo "instance not running: '$state'"; return 1; }
 }
 
 verify_container_stopped() {
     local count
-    count="$(docker ps --filter "label=acc.controller.instance_id=${INSTANCE_ID}" --format '{{.ID}}' | wc -l)"
-    [[ "$count" == "0" ]] || { echo "container still running"; return 1; }
+    # Check the instance specifically; the wake-proxy sidecar lives until delete.
+    count="$(docker ps --filter "name=acc-instance-${INSTANCE_ID}" --format '{{.ID}}' | wc -l)"
+    [[ "$count" == "0" ]] || { echo "instance still running"; return 1; }
 }
 
 verify_container_gone() {

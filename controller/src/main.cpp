@@ -115,6 +115,8 @@ int main(int /*argc*/, char* /*argv*/[])
     LOG_INFO << "  log level     : " << cfg.logLevel;
     LOG_INFO << "  idle timeout  : " << cfg.idleTimeoutSeconds << "s";
     LOG_INFO << "  secure cookie : " << (cfg.secureCookie ? "yes" : "no");
+    LOG_INFO << "  wake-proxy img: " << cfg.wakeProxyImage;
+    LOG_INFO << "  instance net  : " << cfg.instanceNetwork;
 
     // ---- 3. DB + migrations + first-admin --------------------------------
     try {
@@ -166,8 +168,9 @@ int main(int /*argc*/, char* /*argv*/[])
     sidecarLimits.memoryBytes = cfg.sidecarMemoryBytes;
     sidecarLimits.nanoCpus    = cfg.sidecarNanoCpus;
     sidecarLimits.pidsLimit   = cfg.sidecarPidsLimit;
+    // Task 9: wakeProxyImage from CONTROLLER_WAKE_PROXY_IMAGE (default acc-wake-proxy:latest).
     acc::lazytainer::SidecarManager sidecar(dockerClient,
-                                            "acc-lazytainer:latest",
+                                            cfg.wakeProxyImage,
                                             sidecarLimits,
                                             cfg.containerLogMaxSize,
                                             cfg.containerLogMaxFiles);
@@ -207,6 +210,8 @@ int main(int /*argc*/, char* /*argv*/[])
     svcDeps.containerLogMaxSize   = cfg.containerLogMaxSize;
     svcDeps.containerLogMaxFiles  = cfg.containerLogMaxFiles;
     svcDeps.instanceReadonlyRootfs = cfg.instanceReadonlyRootfs;
+    // Task 9: instanceNetwork from CONTROLLER_INSTANCE_NETWORK (default acc-instances).
+    svcDeps.instanceNetwork       = cfg.instanceNetwork;
     acc::api::instances::InstanceService instanceService{std::move(svcDeps)};
 
     // ---- 5. Route registration ------------------------------------------

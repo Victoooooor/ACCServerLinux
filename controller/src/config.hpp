@@ -142,6 +142,22 @@ struct ControllerConfig {
     // Default 64. 0 means "daemon default" (unlimited).
     int64_t sidecarPidsLimit{64LL};
 
+    // ---- Wake-proxy + instance network (Task 9 / de-host-net) ---------
+    // CONTROLLER_WAKE_PROXY_IMAGE — image ref for the per-instance
+    // wake-proxy sidecar (replaces acc-lazytainer:latest). Default
+    // "acc-wake-proxy:latest" matches the udp-wake-proxy Dockerfile output.
+    // Override to use a pinned digest or a private registry image.
+    std::string wakeProxyImage{"acc-wake-proxy:latest"};
+
+    // CONTROLLER_INSTANCE_NETWORK — Docker bridge network name that ACC
+    // instance containers and their wake-proxy sidecars join. Instances are
+    // no longer host-net; they connect to this bridge so the proxy can reach
+    // them by Docker-DNS name (acc-instance-<id>). The network must exist
+    // before instances are created (compose.yml declares it; the operator
+    // can also create it with `docker network create <name>`).
+    // Default "acc-instances".
+    std::string instanceNetwork{"acc-instances"};
+
     // ---- Cookie hardening ----------------------------------------------
     // If true, auth/endpoints sets the `Secure` attribute on the session
     // cookie. We default to false ONLY when the listener is bound to

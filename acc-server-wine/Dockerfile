@@ -131,8 +131,9 @@ RUN set -eux; \
     wine64 --version
 
 # Non-root user matching host UID/GID 1000:1000 (common single-user host setup).
-# The controller will pass --user 1000:1000 anyway; baking this in lets the
-# image run as non-root by default for ad-hoc testing too.
+# NOTE: the controller does NOT set spec.User in buildAccContainerSpec; non-root
+# execution comes solely from the USER directive below. Do not remove USER acc
+# believing the controller enforces it — without this line Wine runs as root.
 RUN set -eux; \
     groupadd --gid 1000 acc; \
     useradd --uid 1000 --gid 1000 --home-dir /home/acc --shell /usr/sbin/nologin --create-home acc; \

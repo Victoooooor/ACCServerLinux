@@ -76,11 +76,17 @@ services:
     # 127.0.0.1:2375. Not exposed beyond loopback.
     ports:
       - "127.0.0.1:2375:2375"
-    # NOTE: read_only is NOT set on this service. tecnativa/docker-socket-proxy's
-    # entrypoint regenerates /usr/local/etc/haproxy/haproxy.cfg from env vars at
-    # boot via `sed` against an in-image template; a read-only rootfs blocks the
-    # write, and tmpfs-mounting that dir hides the template. The container has
-    # no other writable surface, so keeping the fs read-write is acceptable.
+    # read_only: tecnativa/docker-socket-proxy's entrypoint regenerates
+    # /usr/local/etc/haproxy/haproxy.cfg from env vars at boot via `sed` against
+    # an in-image template.  We overlay that one directory with a tmpfs so the
+    # write succeeds while the rest of the rootfs stays read-only.  The tmpfs is
+    # populated at container startup from the image layer before `sed` runs, so
+    # the template is present in memory.
+    read_only: true
+    tmpfs:
+      - /usr/local/etc/haproxy:mode=0755
+    cap_drop:
+      - ALL
     security_opt:
       - no-new-privileges:true
 
@@ -171,6 +177,8 @@ services:
       retries: 3
       start_period: 20s
     mem_limit: 512m
+    cap_drop:
+      - ALL
     security_opt:
       - no-new-privileges:true
 

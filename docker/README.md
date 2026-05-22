@@ -89,6 +89,18 @@ A non-technical user only needs:
   `127.0.0.1:2375`; only the controller (bridge network) and lazytainer
   sidecars (uid 0) can reach the proxy, and both hold the token legitimately.
   To rotate a token, delete and recreate the instance.
+* **Login rate-limit behind a reverse proxy.** The per-IP login limiter keys
+  on the TCP socket peer address (`peerAddr` — Drogon's `req->getPeerAddr()`),
+  not on `X-Forwarded-For`. This is deliberate: trusting `X-Forwarded-For`
+  would let any client spoof an arbitrary IP and bypass the limit. The
+  trade-off is that when the controller sits behind a reverse proxy (Caddy,
+  nginx, Tailscale Funnel, etc.), every login attempt arrives from the proxy's
+  loopback or bridge IP, so all users share a single bucket. The default
+  threshold is 5 failures in a 5-minute sliding window
+  (`LoginRateLimiter::Config` in `controller/src/auth/rate_limit.hpp`).
+  If you run a reverse proxy in front, consider raising the threshold to
+  account for your expected concurrent user count, or terminate auth directly
+  on the controller port and enforce IP-based limits at the proxy layer instead.
 
 ### Reverse-proxy requirement (mandatory for any non-local access)
 

@@ -113,6 +113,30 @@ WORKDIR /opt/server/cfg
 # Game UDP, game TCP, HTTP admin (defaults; controller may re-map by config)
 EXPOSE 9231/udp 9232/tcp 9600/tcp
 
+# Liveness check: confirm the ACC TCP admin port is listening.
+#
+# accServer.exe opens its TCP port (9232 by default, matching the EXPOSE above)
+# only after a successful Steam/lobby registration — so a passing check means
+# Wine is alive AND the game process reached its ready state. We use bash's
+# built-in /dev/tcp redirection to probe the port without requiring nc/curl
+# (both absent from the minimal image); bash is present in debian:12-slim.
+#
+# Tuning rationale:
+#   --interval=30s    One probe every 30 s keeps overhead negligible.
+#   --timeout=5s      TCP connect on loopback completes in <1 s; 5 s is a
+#                     generous allowance for a transiently busy host.
+#   --start-period=90s  Wine prefix init + accServer lobby registration takes
+#                     20-60 s on cold start; give 90 s before failure counts.
+#   --retries=3       Three consecutive misses → unhealthy (daemon restarts the
+#                     container if the compose restart policy says so).
+#
+# The port (9232) is the ACC TCP default and matches the EXPOSEd port above.
+# If an operator changes the TCP port in the ACC configuration JSON they can
+# override this at build time: docker build --build-arg ACC_TCP_PORT=<port>.
+ARG ACC_TCP_PORT=9232
+HEALTHCHECK --interval=30s --timeout=5s --start-period=90s --retries=3 \
+    CMD bash -c "exec 3<>/dev/tcp/127.0.0.1/${ACC_TCP_PORT} 2>/dev/null"
+
 # tini as PID 1, -g forwards signals to the whole process group so docker
 # pause / stop reach Xvfb + wineserver + accServer cleanly.
 ENTRYPOINT ["/usr/bin/tini", "-g", "--", "/usr/local/bin/entrypoint.sh"]

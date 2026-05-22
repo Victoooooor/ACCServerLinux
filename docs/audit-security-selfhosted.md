@@ -40,82 +40,57 @@ rearchitecture.
 
 ## Findings summary
 
-| Sev | ID | Area | Issue |
-|-----|----|------|-------|
-| 🔴 Critical | C1 | Host | Untrusted host-net game container can reach the socket-proxy → `containers/create` → host root |
-| 🟠 High | H1 | Resource | acc-instance container has **no** memory / hard-CPU / pids limit (DTO lacks the fields) |
-| 🟠 High | H2 | Resource | sidecar + socket-proxy have **no** limits; no max-instance cap → aggregate "nest" unbounded |
-| 🟠 High | H3 | Exposure | Controller serves plaintext HTTP on `0.0.0.0:8080`; no enforced TLS for public exposure |
-| 🟠 High | H4 | Host | lazytainer sidecar over-privileged: full caps + NET_ADMIN/NET_RAW, no `no-new-privileges`, root, host-net, Docker access |
-| 🟡 Medium | M1 | Resource | Instance logs/results + json-file container logs unbounded → host disk exhaustion |
-| 🟡 Medium | M2 | Auth | Legacy NULL-token internal callback accepts any RFC1918 peer |
-| 🟡 Medium | M3 | Host | socket-proxy + controller missing `cap_drop: ALL`; proxy not `read_only` (README falsely claims it is) |
-| 🟡 Medium | M4 | Supply | acc-server-wine ships `wget`/`gnupg`/`cabextract` in runtime; images not digest-pinned; WineHQ key unverified |
-| 🟡 Medium | M5 | Host | No `ReadonlyRootfs` on any container |
-| ⚪ Low | L1 | Auth | Callback token in container env + DB plaintext (inspectable via proxy) |
-| ⚪ Low | L2 | Auth | Login rate-limit shares one bucket behind a reverse proxy (DDoS out of scope) |
-| ⚪ Low | L3 | Docs | README + Dockerfile comments drift from reality (security-relevant) |
-| ⚪ Low | L4 | Ops | No HEALTHCHECK on acc-server-wine; WS instance-id charset unconstrained |
+| Sev | ID | Area | Issue | Status |
+|-----|----|------|-------|--------|
+| 🔴 Critical | C1 | Host | Untrusted host-net game container can reach the socket-proxy → `containers/create` → host root | **FIXED** — de-host-net (bridge isolation); host firewall approach from b1cf3c2 superseded |
+| 🟠 High | H1 | Resource | acc-instance container has **no** memory / hard-CPU / pids limit (DTO lacks the fields) | fixed |
+| 🟠 High | H2 | Resource | sidecar + socket-proxy have **no** limits; no max-instance cap → aggregate "nest" unbounded | fixed |
+| 🟠 High | H3 | Exposure | Controller serves plaintext HTTP on `0.0.0.0:8080`; no enforced TLS for public exposure | fixed |
+| 🟠 High | H4 | Host | lazytainer sidecar over-privileged: full caps + NET_ADMIN/NET_RAW, no `no-new-privileges`, root, host-net, Docker access | **SUPERSEDED** — wake-proxy has no Docker access, no host-net, no NET_RAW, capDrop ALL |
+| 🟡 Medium | M1 | Resource | Instance logs/results + json-file container logs unbounded → host disk exhaustion | fixed |
+| 🟡 Medium | M2 | Auth | Legacy NULL-token internal callback accepts any RFC1918 peer | fixed |
+| 🟡 Medium | M3 | Host | socket-proxy + controller missing `cap_drop: ALL`; proxy not `read_only` (README falsely claims it is) | fixed |
+| 🟡 Medium | M4 | Supply | acc-server-wine ships `wget`/`gnupg`/`cabextract` in runtime; images not digest-pinned; WineHQ key unverified | fixed |
+| 🟡 Medium | M5 | Host | No `ReadonlyRootfs` on any container | fixed |
+| ⚪ Low | L1 | Auth | Callback token in container env + DB plaintext (inspectable via proxy) | noted; bounded — socket-proxy no longer reachable from game container |
+| ⚪ Low | L2 | Auth | Login rate-limit shares one bucket behind a reverse proxy (DDoS out of scope) | noted |
+| ⚪ Low | L3 | Docs | README + Dockerfile comments drift from reality (security-relevant) | fixed |
+| ⚪ Low | L4 | Ops | No HEALTHCHECK on acc-server-wine; WS instance-id charset unconstrained | open |
 
 ---
 
 ## 🔴 C1 — Game container → Docker socket-proxy → host root
 
-**The chain:**
+**STATUS: FIXED** — closed by the de-host-net re-architecture
+(`docs/design-instance-bridge-wake-proxy.md`; merged in this branch).
 
-1. `acc-instance` runs `networkMode = "host"` (`controller/src/api/instances/service.cpp:229`) — architecture-locked for UDP latency.
-2. Host network ⇒ the container's `127.0.0.1` **is the host's loopback**.
-3. The socket-proxy is published on `127.0.0.1:2375` (`docker/compose.yml:78`), intentionally, so host-net lazytainer sidecars can reach it (`docker/compose.yml:73-76`).
-4. ⇒ A compromised game container can also reach `127.0.0.1:2375`.
-5. The proxy allows `CONTAINERS=1` + `POST=1` (`docker/compose.yml:43-44`). The Tecnativa proxy filters by **API path/verb only — never the request body**. So `POST /containers/create` with an arbitrary `HostConfig` (`Binds: ["/:/host"]`, `Privileged: true`) is permitted, followed by `/start`.
-6. ⇒ **root on the host.** `EXEC=0` is irrelevant — `Cmd` is set at create time; no exec needed.
+**The original chain (historical):**
 
-This voids the `architecture.md:68` guarantee. The verb allowlist contains a
-*compromised controller* somewhat, but does **not** contain a compromised
-host-network instance, because `containers/create` itself is the host-root
-primitive and it is on the allowlist.
+1. `acc-instance` ran `networkMode = "host"` — architecture-locked for UDP latency.
+2. Host network ⇒ the container's `127.0.0.1` was the host's loopback.
+3. The socket-proxy was published on `127.0.0.1:2375` so host-net lazytainer
+   sidecars could reach it.
+4. ⇒ A compromised game container could also reach `127.0.0.1:2375` and
+   POST `/containers/create` with `Binds:["/:/host"], Privileged:true` → host root.
 
-**Why Critical here specifically:** the component with the largest, most-exposed,
-least-auditable attack surface (Wine + closed-source binary + raw public UDP)
-is the one with the path — and it is about to go on the public internet.
+**Fix applied (closes at the root via Docker config, no host script):**
 
-**Note on the lazytainer coupling:** the loopback publish exists *solely* for
-the sidecars. The fork POSTs pause/wake to the controller callback and returns
-early (`lazytainer-fork/src/group.go:131-138`, `158-166`), but it still opens a
-Docker client at startup (`lazytainer-fork/src/lazytainer.go:80,82` —
-`NegotiateAPIVersion` + `ContainerList`) and in its monitor loop
-(`group.go:80,249`). So lazytainer **still needs** the socket for discovery; the
-publish cannot simply be deleted without the fork change in fix #3.
+- ACC instance containers now run on the **`acc-instances` bridge network**
+  with published game ports. They cannot reach the socket-proxy, which lives
+  only on the internal `controller-net` bridge.
+- The `127.0.0.1:2375` ports stanza has been **deleted** from `compose.yml`.
+  The socket-proxy is now internal-only; only the controller can reach it by
+  bridge DNS.
+- The host iptables uid-rule from `b1cf3c2` (`scripts/harden-host.sh`) is
+  **superseded and deleted**. Network isolation via Docker config is the fix,
+  not a host firewall.
+- The UDP wake-proxy sidecar (replaces lazytainer) needs **no Docker access**
+  — it holds no Docker socket, no host-net, no `containers/create` capability.
+  So even if the proxy sidecar were compromised, there is no Docker API path.
 
-**Fix (layered — do #1 and #2 before exposure):**
-
-1. **Host firewall: deny the game uid from the proxy.** The game process is
-   pinned at uid 1000 (image `USER acc`; `capDrop:ALL` removes `CAP_SETUID`;
-   `no-new-privileges` blocks setuid binaries — it cannot change uid).
-   lazytainer runs as root; the controller uses the bridge DNS name, not
-   loopback. So:
-   ```bash
-   # On the host. Loopback packets are locally-generated, so -m owner works.
-   iptables  -A OUTPUT -o lo -p tcp --dport 2375 -m owner --uid-owner 1000 -j REJECT
-   ip6tables -A OUTPUT -o lo -p tcp --dport 2375 -m owner --uid-owner 1000 -j REJECT
-   ```
-   Game container blocked; lazytainer (uid 0) + controller (bridge) unaffected.
-   Assumes no userns-remap renumbering uid 1000.
-2. **Enable Docker `userns-remap`** on the host (`/etc/docker/daemon.json:
-   {"userns-remap":"default"}`). Then even if #1 is bypassed, a created
-   container's "root" maps to an unprivileged host uid, and
-   `--privileged` + host-bind escalation is refused/neutered. Re-test instance
-   spawn after enabling.
-3. **Longer-term (closes it at the root):** make the lazytainer fork
-   **Docker-free** — have the controller pass the target container ID/ports
-   directly, drop `ContainerList` / `NegotiateAPIVersion` and the
-   `getContainers()` calls, keep pure-pcap counting + the existing callback
-   actuation. Then the `127.0.0.1:2375` publish can be deleted and the proxy
-   lives only on the internal bridge, unreachable from any host-net container.
-
-**Live verification recommended:** from inside a running acc-instance container,
-confirm `curl http://127.0.0.1:2375/version` succeeds today (it should) and
-fails after applying #1.
+**Residual risk:** none for the game container reaching the socket-proxy.
+`userns-remap` remains an optional additional layer for defense-in-depth but
+is not required to close C1.
 
 ---
 
@@ -184,19 +159,20 @@ loopback. Document it as a hard prerequisite, not a suggestion. Keep
 
 ## 🟠 H4 — Over-privileged lazytainer sidecar
 
-`SidecarManager::buildSpec`: `capAdd = {NET_ADMIN, NET_RAW}`
-(`controller/src/lazytainer/sidecar.cpp:184`), **no `capDrop`**, **no
-`securityOpt`/no-new-privileges**, no `User`, `networkMode=host`, and it talks
-to the Docker proxy. So it keeps the full default capability set (`CHOWN`,
-`DAC_OVERRIDE`, `SETUID`, `KILL`, …) **plus** the two network caps, as root, on
-the host network, with Docker access — a second C1-style host-root path if the
-sidecar is compromised. Its base image is `alpine:latest` (unpinned).
+**STATUS: SUPERSEDED** — the lazytainer fork (`lazytainer-fork/`) has been
+deleted and replaced by the **UDP wake-proxy sidecar** (`udp-wake-proxy/`).
 
-**Fix:** `capDrop: ALL` then re-add only `NET_RAW` (pcap needs it; `NET_ADMIN`
-is likely unnecessary for read-only counting — test dropping it); add
-`no-new-privileges:true`; run as a dedicated non-root uid distinct from the
-game's 1000; pin the base image to a digest. If H1's "Docker-free lazytainer"
-lands, it also loses the need for Docker access.
+The new sidecar has none of the H4 surface:
+- **No Docker access** — no Docker socket mount, no `DOCKER_HOST` env,
+  no `ContainerList`/`NegotiateAPIVersion` calls.
+- **No host-net** — runs on the `acc-instances` bridge.
+- **No NET_RAW / NET_ADMIN** — it is a pure UDP NAT relay + HTTP callback
+  client; packet capture is not needed.
+- **`capDrop: ALL`** + `no-new-privileges` + non-root (`nonroot:nonroot`
+  from the distroless base) + `read_only` rootfs.
+- **Distroless static base** — no shell, no package manager, no wget.
+
+The original H4 issue (second C1-path via the sidecar) no longer exists.
 
 ---
 
@@ -307,5 +283,6 @@ Checked and correct:
   tests in the mirrored `controller/tests/...` dirs — a serializer change
   without a test fails review per `CLAUDE.md`.
 - C1 #1/#2 and H3 are host/compose config and need no code change.
-- C1 #3 (Docker-free lazytainer) is a Go change in `lazytainer-fork/` + dropping
-  the env wiring in `sidecar.cpp` + the compose loopback publish.
+- C1 is fully closed by de-host-net (bridge isolation). The lazytainer fork
+  and `lazytainer-fork/` directory have been deleted; the wake-proxy sidecar
+  (`udp-wake-proxy/`) replaces it with no Docker access and no host-net.

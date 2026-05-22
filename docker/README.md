@@ -6,8 +6,8 @@ docker-socket-proxy that mediates Docker API access, and the named volumes
 that hold persistent state.
 
 It does **not** manage individual ACC server instances. The controller spawns
-those (and their lazytainer wake-on-packet sidecars) dynamically through the
-Docker Engine API. See [`../docs/architecture.md`](../docs/architecture.md)
+those (and their UDP wake-proxy sidecars) dynamically through the Docker
+Engine API. See [`../docs/architecture.md`](../docs/architecture.md)
 for the full topology.
 
 ---
@@ -45,24 +45,32 @@ A non-technical user only needs:
 | Named volumes           | yes           | `controller-db`, `acc-binary`, `acc-cfg-shared`        |
 | Internal bridge network | yes           | `controller-net` (name: `acc-controller-net`)          |
 | acc-server-wine containers | **no**     | spawned per-instance by the controller via Docker API  |
-| lazytainer sidecars     | **no**        | spawned per-instance by the controller                 |
+| udp-wake-proxy sidecars | **no**        | spawned per-instance by the controller on acc-instances bridge |
 
 ---
 
 ## Security notes
 
+* **Game containers are network-isolated (C1 closed).** ACC instance
+  containers run on the `acc-instances` bridge, not host-net. They cannot
+  reach the socket-proxy. The UDP wake-proxy sidecar owns the host-port
+  publish and NATs traffic to the instance — no Docker access, no host-net,
+  no NET_RAW capability.
 * **Socket-proxy verbs are locked down.** The controller never sees the raw
   `docker.sock`. Only the verbs needed for the documented instance lifecycle
   are allowed (containers/images/networks/volumes/pause). `EXEC`, `BUILD`,
-  `COMMIT`, `SWARM`, etc. are denied. A controller compromise should not be
-  able to escalate to host root through Docker.
+  `COMMIT`, `SWARM`, etc. are denied.
 * **ACC binary is read-only.** The controller mounts `/srv/acc/binary` RO and
   passes the same RO mount down to each instance container. Game updates
   happen by rsyncing on the host, never by a running container writing to the
   binary.
-* **Internal network.** `controller-net` is a user-defined bridge. The
-  socket-proxy publishes no host port; the controller reaches it only by
-  service-name DNS (`docker-socket-proxy:2375`).
+* **Internal-only socket-proxy.** `controller-net` is a user-defined bridge.
+  The socket-proxy publishes **no host port**; only the controller can reach
+  it by service-name DNS (`docker-socket-proxy:2375`).
+* **`acc-instances` bridge.** The controller also joins `acc-instances` so
+  wake-proxy sidecars can POST their wake/pause callbacks back to
+  `http://acc-controller:8080` by Docker DNS — no loopback or host publish
+  needed.
 * **`no-new-privileges`** is set on both services. Both services drop all Linux
   capabilities (`cap_drop: ALL`); neither needs any cap (controller listens on
   port 8080 > 1024; proxy communicates over a unix socket and listens on 2375).
@@ -71,8 +79,8 @@ A non-technical user only needs:
   regenerated at startup while the rest of the rootfs stays immutable.
 * **Disk exhaustion guard (M1).** The controller sets
   `HostConfig.LogConfig { "Type": "json-file", "Config": { "max-size": "10m",
-  "max-file": "3" } }` on every spawned container (ACC instance and lazytainer
-  sidecar), bounding their stdout/stderr log growth to ~30 MiB per container.
+  "max-file": "3" } }` on every spawned container (ACC instance and
+  wake-proxy sidecar), bounding their stdout/stderr log growth to ~30 MiB per container.
   Tune via `CONTROLLER_LOG_MAX_SIZE` and `CONTROLLER_LOG_MAX_FILES` env vars.
   **Additionally**, `$ACC_CFG_HOST_PATH` (env `CONTROLLER_ACC_CFG_ROOT`)
   should be on a **quota’d or size-limited filesystem**: `accServer.exe` writes
@@ -81,14 +89,13 @@ A non-technical user only needs:
   A dedicated `ext4` volume with a size limit (or a per-user filesystem quota)
   is the complementary safeguard.  See `docs/audit-security-selfhosted.md §M1`.
 * **Per-instance callback tokens** are 256-bit random values (RAND_bytes).
-  Each lives in the spawned lazytainer sidecar's env and in the
+  Each lives in the wake-proxy sidecar's env and in the
   `instances.internal_token` SQLite column — both in plaintext. Anyone who
   can reach the socket-proxy and issue a container-inspect call can read it.
-  This is bounded by the C1 host-firewall rule (see
-  `docs/audit-security-selfhosted.md`) that denies game uid 1000 from
-  `127.0.0.1:2375`; only the controller (bridge network) and lazytainer
-  sidecars (uid 0) can reach the proxy, and both hold the token legitimately.
-  To rotate a token, delete and recreate the instance.
+  The game container can no longer reach the proxy (C1 closed by bridge
+  isolation); only the controller (bridge network) and the wake-proxy sidecar
+  can reach it, and both hold the token legitimately. To rotate a token,
+  delete and recreate the instance.
 * **Login rate-limit behind a reverse proxy.** The per-IP login limiter keys
   on the TCP socket peer address (`peerAddr` — Drogon's `req->getPeerAddr()`),
   not on `X-Forwarded-For`. This is deliberate: trusting `X-Forwarded-For`

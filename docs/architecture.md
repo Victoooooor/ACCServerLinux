@@ -20,7 +20,7 @@ Replace child-process model of accweb with controller-container + per-instance D
 │                           │  │ Docker Engine API       │──┼──┐   │
 │                           │  │ client (Unix socket)    │  │  │   │
 │                           │  └─────────────────────────┘  │  │   │
-│                           │  Idle watchdog goroutines      │  │   │
+│                           │  Idle watchdog + wake-proxy    │  │   │
 │                           └───────────────────────────────┘  │   │
 │                                                              │   │
 │   docker.sock (mounted via socket-proxy, restricted verbs) ◄─┘   │
@@ -209,18 +209,24 @@ Wake triggers:
 - HTTP API call (manual or scheduled pre-warm)
 - Inbound UDP packet on instance's port → handled by **per-instance lazytainer sidecar (decided)**
 
-### Lazytainer integration
+### UDP wake-proxy sidecar integration
 
-For each ACC instance container, controller also spawns a paired `lazytainer` sidecar configured with:
-- `lazytainer.group=<instance_uuid>`
-- `lazytainer.group.<uuid>.ports=<udp_port>,<tcp_port>`
-- `lazytainer.group.<uuid>.sleepMethod=pause`
-- `lazytainer.group.<uuid>.inactiveTimeout=<configurable, default 1800>`
-- `lazytainer.group.<uuid>.netInterface=eth0`
+For each ACC instance container, the controller also spawns a paired
+`acc-wake-proxy` sidecar. Env configuration passed at spawn:
 
-Lazytainer runs on host network too. When ACC instance idle and no traffic → `docker pause`. On packet → `docker unpause`. Controller's own auto-pause logic (player-count based) is secondary; lazytainer handles network-driven wake.
+- `PROXY_UPSTREAM_HOST=acc-instance-<uuid>` — Docker-DNS name of the instance.
+- `PROXY_LISTEN_UDP` / `PROXY_LISTEN_TCP` — port to publish on the host.
+- `PROXY_UPSTREAM_UDP` / `PROXY_UPSTREAM_TCP` — matching port inside the instance.
+- `LAZYTAINER_WAKE_CALLBACK_URL` / `LAZYTAINER_PAUSE_CALLBACK_URL` —
+  `http://acc-controller:8080/api/internal/instances/<uuid>/wake|pause`
+- `LAZYTAINER_CALLBACK_TOKEN` — per-instance 256-bit secret (DB column
+  `instances.internal_token`). The handler verifies it with a constant-time
+  compare; no loopback requirement for token-bearing rows.
+- `PROXY_IDLE_TIMEOUT` — seconds before the proxy fires the pause callback.
 
-On instance delete: controller stops both ACC container and its lazytainer sidecar.
+The sidecar owns the host-port publish; the instance container exposes its
+ports only on the `acc-instances` bridge (no `portBindings` on the instance
+spec). On instance delete the controller stops and removes both containers.
 
 ## Port allocation strategy
 
@@ -260,11 +266,32 @@ Controller container mounts:
 - SQLite DB → named volume `controller-db`
 - Read-only mount of all `acc-cfg-*` for log parsing (optional; could use docker logs API)
 
-## Network model — host (decided)
+## Network model — bridged + wake-proxy (decided; supersedes host-net)
 
-Instances use `--network=host`. Game ports bind directly on host eth0. Zero NAT latency. Port collisions managed by controller's allocator with DB-backed reservation table.
+Instances run on the **`acc-instances` bridge network** with published game
+ports. Each instance is paired with a **UDP wake-proxy sidecar** that:
 
-Trade-off accepted: per-instance isolation is weaker (all share host net namespace) but UDP latency is the primary concern for racing sim. Controller's port allocator + RBAC prevents user-driven collisions.
+- Owns the published host port (UDP + TCP).
+- NATs UDP per-client flow to the instance by Docker-DNS name.
+- Fires the controller's token-gated `/api/internal/instances/{id}/wake`
+  callback on inbound-while-idle (debounced).
+- Reports `last-activity`; controller idle logic pauses after the
+  configured timeout.
+
+This arrangement closes finding **C1** at the root: ACC instance containers
+are network-isolated on a bridge and cannot reach the socket-proxy at all.
+No host firewall rule is required.
+
+**`userland-proxy: false`** in `/etc/docker/daemon.json` (see
+`docker/daemon.json.example`) keeps published-port latency at kernel-DNAT
+speed — measured equivalent to the old host-net path (see
+`docs/design-instance-bridge-wake-proxy.md §3`).
+
+The controller joins both `controller-net` (for socket-proxy access) and
+`acc-instances` (so wake-proxy sidecars can POST their callbacks to
+`http://acc-controller:8080` by Docker DNS without needing host-net).
+
+Port collisions are still managed by the controller's DB-backed allocator.
 
 ## Live streaming model
 
@@ -381,8 +408,12 @@ ACCServerLinux/
 ## Decisions locked
 
 1. ✅ Frontend: **React 18 + Vite** (+ Tailwind, shadcn/ui, react-hook-form/zod, TanStack Query, Zustand, react-router v6)
-2. ✅ Network model: **`--network=host`** for ACC instances; port collisions managed by controller allocator
-3. ✅ Wake-on-packet: **lazytainer sidecar per instance**; controller manages config via labels
+2. ✅ Network model: **bridged + published ports** for ACC instances on the
+   `acc-instances` bridge. Host-net was reversed (`docs/design-instance-bridge-wake-proxy.md`).
+   `userland-proxy:false` keeps kernel-DNAT latency at par. Port collisions
+   managed by controller allocator.
+3. ✅ Wake-on-packet: **UDP wake-proxy sidecar per instance** (`acc-wake-proxy`);
+   no Docker access, no host-net, no NET_RAW. Replaces the lazytainer fork.
 4. ✅ SPA delivery: **bundled into controller image** at build time (multi-stage Dockerfile: build SPA, COPY dist into controller image, Drogon serves as static files). Separate nginx adds ops cost for no benefit at this scale.
 
 ## Constraints carried forward

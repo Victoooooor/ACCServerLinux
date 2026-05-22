@@ -15,7 +15,7 @@ Browser ─► controller (C++ Drogon, port 8080)
      │  (Wine + accServer.exe)│
      └────────────────────────┘
      ┌────────────────────────┐
-     │  lazytainer × N        │  ← pauses sibling on idle, wakes on packet
+     │  udp-wake-proxy × N    │  ← pauses sibling on idle, wakes on packet
      └────────────────────────┘
 ```
 
@@ -26,8 +26,8 @@ Browser ─► controller (C++ Drogon, port 8080)
 - **Browser UI** for creating, editing, starting, pausing, deleting
   instances. Live console log streaming over WebSocket. Full ACC
   `event.json` / `entrylist.json` / `bop.json` editors.
-- **Auto-pause on idle, wake on first UDP packet** via `lazytainer`
-  sidecars — sub-second resume, near-zero idle CPU/RAM.
+- **Auto-pause on idle, wake on first UDP packet** via a lightweight
+  UDP wake-proxy sidecar — sub-second resume, near-zero idle CPU/RAM.
 - **Real auth from day one**: bcrypt + sessions + rate-limit + audit log +
   RBAC (admin / mod / viewer) + optional TOTP.
 - **Reverse-proxy-friendly**: controller serves SPA + REST + WS on a
@@ -70,11 +70,12 @@ steamcmd \
   +quit
 ```
 
-### 3. Pull / tag third-party images
+### 3. Build the wake-proxy sidecar image
 
 ```bash
-docker pull ghcr.io/vmorganp/lazytainer:latest
-docker tag ghcr.io/vmorganp/lazytainer:latest ghcr.io/vmorganp/lazytainer:main
+cd udp-wake-proxy
+docker build -t acc-wake-proxy:dev . && docker tag acc-wake-proxy:dev acc-wake-proxy:latest
+cd ..
 ```
 
 ### 4. Configure and bring up the stack
@@ -121,7 +122,6 @@ on the same public IP:
 | `9235` / `9236` | UDP / TCP | Third ACC instance | per instance |
 | ... | UDP / TCP | (allocator base+2N) | ... |
 | `8999` | UDP | LAN-discovery server-list response | only if using `serverList.json` distribution path |
-| `2375` (loopback only) | TCP | docker-socket-proxy (instance lifecycle) | internal — DO NOT expose publicly |
 
 ### Allocation rules
 
@@ -174,7 +174,7 @@ cd docker
 docker compose build controller && docker compose up -d controller
 ```
 
-The socket-proxy, running ACC instances, and lazytainer sidecars are
+The socket-proxy, running ACC instances, and wake-proxy sidecars are
 left untouched.
 
 ### Update the ACC server binary
@@ -197,7 +197,7 @@ docker compose down -v    # DESTRUCTIVE — wipes the SQLite DB
 ```
 
 `docker compose down` does NOT remove dynamic ACC instance containers
-or their lazytainer sidecars; they were spawned by the controller, not
+or their wake-proxy sidecars; they were spawned by the controller, not
 by compose. Either delete them from the UI before `down`, or sweep with
 `docker ps --filter label=acc.controller.instance_id` + `docker rm`.
 
@@ -277,9 +277,8 @@ Install the v2 plugin: `sudo pacman -S docker-compose` (Arch) or
 **Smoke test fails at `create-instance` with `No such image: acc-server-wine:latest`**
 Build the image: `cd acc-server-wine && docker build -t acc-server-wine:dev . && docker tag acc-server-wine:dev acc-server-wine:latest`.
 
-**Smoke test fails at `create-instance` with `No such image: ghcr.io/vmorganp/lazytainer:main`**
-The `:main` tag doesn't exist on GHCR; tag `latest` as `:main` locally:
-`docker pull ghcr.io/vmorganp/lazytainer:latest && docker tag ghcr.io/vmorganp/lazytainer:latest ghcr.io/vmorganp/lazytainer:main`.
+**Smoke test fails at `create-instance` with `No such image: acc-wake-proxy:latest`**
+Build the wake-proxy image: `cd udp-wake-proxy && docker build -t acc-wake-proxy:dev . && docker tag acc-wake-proxy:dev acc-wake-proxy:latest`.
 
 **`Permission denied` creating `/srv/acc/cfg/<uuid>`**
 The cfg host dir must be writable by uid 1000:

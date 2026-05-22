@@ -63,13 +63,60 @@ A non-technical user only needs:
 * **Internal network.** `controller-net` is a user-defined bridge. The
   socket-proxy publishes no host port; the controller reaches it only by
   service-name DNS (`docker-socket-proxy:2375`).
-* **Reverse proxy in front for production.** Host port `8080` is published
-  bare. For any non-localhost exposure, put Caddy / nginx / Tailscale Funnel
-  in front for TLS termination and Host-header / IP allow-listing. The
-  controller’s session cookies are `Secure; SameSite=Strict`, so they require
-  HTTPS to work in browsers anyway.
-* **`no-new-privileges`** is set on both services; the socket-proxy runs
-  `read_only: true` with a `tmpfs` `/tmp`.
+* **`no-new-privileges`** is set on both services.
+
+### Reverse-proxy requirement (mandatory for any non-local access)
+
+The controller is bound to **loopback only** (`127.0.0.1:<port>`). This is
+intentional and must not be changed. For any access beyond the local machine
+you MUST put a TLS-terminating reverse proxy in front:
+
+```
+Browser  ──HTTPS──►  Caddy / nginx / Tailscale  ──HTTP──►  127.0.0.1:8080
+```
+
+**Why this is non-negotiable:**
+
+* Session cookies carry `Secure; SameSite=Strict`. Browsers silently drop
+  `Secure` cookies over plain HTTP — login will not work without TLS.
+* The admin API (user management, instance lifecycle, audit log) must never
+  travel over plaintext on an untrusted network.
+
+**Quick setup examples:**
+
+Caddy (recommended — auto-HTTPS via Let’s Encrypt):
+```
+# /etc/caddy/Caddyfile
+acc.example.com {
+    reverse_proxy 127.0.0.1:8080
+}
+```
+
+nginx:
+```nginx
+server {
+    listen 443 ssl;
+    server_name acc.example.com;
+    ssl_certificate     /path/to/cert.pem;
+    ssl_certificate_key /path/to/key.pem;
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+    }
+}
+```
+
+Tailscale Funnel (zero-cert option for private access):
+```bash
+tailscale funnel --bg 8080
+```
+
+After the proxy is in place, ensure your `.env` has:
+```
+CONTROLLER_PUBLIC_BASE_URL=https://acc.example.com
+CONTROLLER_SECURE_COOKIE=true
+```
 
 ---
 

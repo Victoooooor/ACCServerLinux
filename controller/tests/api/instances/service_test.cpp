@@ -1291,6 +1291,22 @@ TEST(InstanceServiceFreeHelpers, BuildAccContainerSpecDefaultNetworkIsAccInstanc
     EXPECT_EQ(*spec.networkMode, "acc-instances");
 }
 
+// Healthcheck override: every controller-spawned acc-server-wine container
+// must have the image's HEALTHCHECK suppressed via Test=["NONE"] on the
+// create spec. Background: Docker 29 + cgroup-v2 implicitly unfreezes the
+// freezer cgroup to run healthcheck exec — defeating docker pause. The
+// controller has its own state authority + wake-proxy idle reporting, so
+// the image-level HEALTHCHECK is redundant + harmful for paused instances.
+// See types.hpp disableHealthcheck comment and audit-security-selfhosted.md
+// round-2 N7.
+TEST(InstanceServiceFreeHelpers, BuildAccContainerSpecDisablesHealthcheck)
+{
+    auto spec = buildAccContainerSpec(
+        "id", "img", 9231, 9232, fs::path{"/cfg"}, fs::path{});
+    ASSERT_TRUE(spec.disableHealthcheck.has_value());
+    EXPECT_TRUE(*spec.disableHealthcheck);
+}
+
 // ServiceDeps.instanceNetwork flows through to the container spec.
 TEST_F(InstanceServiceTest, CreatePassesInstanceNetworkToDockerSpec)
 {

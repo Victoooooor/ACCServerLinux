@@ -190,6 +190,25 @@ struct ContainerCreateSpec {
     // carve out writable scratch space for /tmp, /run, etc.
     std::vector<std::pair<std::string, std::string>> tmpfs;
 
+    // disableHealthcheck == --health-cmd=NONE. When true, emits
+    // Config.Healthcheck = {"Test": ["NONE"]} so the image-defined
+    // HEALTHCHECK is suppressed for this container.
+    //
+    // Why we need this for paused instances: Docker's healthcheck runner
+    // periodically `docker exec`s the configured CMD on the container.
+    // On Docker 29 with cgroup-v2 the freezer cgroup is briefly unfrozen
+    // to launch the exec, which DEFEATS `docker pause` — the container
+    // alternates paused / unpaused every healthcheck interval (~30s),
+    // and the wake-proxy keepalive heartbeat we install upstream gets
+    // out of sync because the controller never knows about the
+    // Docker-internal unpauses (no /api/internal/.../wake call ever
+    // fires). Observed live 2026-05-23 — see audit-security-selfhosted.md
+    // round-2 row N7. Setting Test=["NONE"] in the create spec keeps the
+    // image's HEALTHCHECK definition intact for standalone use but
+    // suppresses it for controller-spawned containers, restoring the
+    // pause→stay-paused invariant.
+    std::optional<bool>                         disableHealthcheck;
+
     friend bool operator==(const ContainerCreateSpec&,
                            const ContainerCreateSpec&) = default;
 };

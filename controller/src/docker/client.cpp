@@ -162,6 +162,18 @@ Json::Value toJson(const ContainerCreateSpec& s)
         j["ExposedPorts"] = std::move(ep);
     }
 
+    // Healthcheck override. Setting Test=["NONE"] suppresses the image's
+    // HEALTHCHECK for this container only. See the field comment in
+    // types.hpp — keeps `docker pause` from being defeated by exec-based
+    // healthchecks on cgroup-v2 hosts (Docker 29, observed 2026-05-23).
+    if (s.disableHealthcheck && *s.disableHealthcheck) {
+        Json::Value hc(Json::objectValue);
+        Json::Value test(Json::arrayValue);
+        test.append("NONE");
+        hc["Test"] = std::move(test);
+        j["Healthcheck"] = std::move(hc);
+    }
+
     // ---- HostConfig (always emit even if empty so the daemon sees us) ----
     Json::Value host(Json::objectValue);
 

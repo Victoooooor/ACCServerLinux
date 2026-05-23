@@ -326,6 +326,20 @@ acc::docker::ContainerCreateSpec buildAccContainerSpec(
         };
     }
 
+    // Suppress the image's HEALTHCHECK for controller-spawned instances.
+    // The acc-server-wine image ships a 30s TCP-probe HEALTHCHECK (added
+    // as the L4 audit fix). Docker 29 on cgroup-v2 hosts implicitly
+    // unfreezes the freezer cgroup to run that probe's `docker exec`,
+    // which DEFEATS `docker pause`: paused instances bounce
+    // paused→running every healthcheck interval, none of those wakes go
+    // through the controller API (so the DB and the wake-proxy keepalive
+    // get out of sync). The controller has its own state authority +
+    // wake-proxy idle reporting, so Docker's healthcheck is redundant
+    // here. Standalone use of the image (outside the controller) keeps
+    // the HEALTHCHECK because the spec override only affects
+    // controller-created containers.
+    spec.disableHealthcheck = true;
+
     return spec;
 }
 

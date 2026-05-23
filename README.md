@@ -145,9 +145,10 @@ instance. Pair is never reused until the instance row is deleted.
 For a public-domain deploy, open at least:
 
 ```
-TCP 443                ← HTTPS web UI through reverse proxy (Caddy/nginx)
-UDP 9231-9330          ← ACC game UDP for up to 50 instances
-TCP 9232-9330          ← ACC game TCP handshake
+UDP 9231-9330          ← ACC game UDP for up to 50 instances (REQUIRED)
+TCP 9232-9330          ← ACC game TCP handshake             (REQUIRED)
+TCP 443                ← only if you expose the admin UI through a TLS
+                         reverse proxy. Skip for local-only admin.
 UDP 8999               ← optional, only if using `serverList.json` league
                          distribution (handbook §III.3.1)
 ```
@@ -209,11 +210,26 @@ or their wake-proxy sidecars; they were spawned by the controller, not
 by compose. Either delete them from the UI before `down`, or sweep with
 `docker ps --filter label=acc.controller.instance_id` + `docker rm`.
 
-### Behind a reverse proxy
+### Access patterns
 
-Port 8080 is bare HTTP. Put Caddy / nginx / Tailscale Funnel in front
-for any non-localhost exposure. Cookies are `Secure; SameSite=Strict`,
-so browsers require HTTPS to round-trip the session.
+The controller binds `127.0.0.1:<port>` only. Two supported access
+patterns:
+
+**Local-only** — for a single-operator box where the admin UI is reached
+from the same host (SSH tunnel + localhost browser, or running ACC on
+the same machine). Set `CONTROLLER_SECURE_COOKIE=false` in
+`docker/.env` and access via `http://localhost:8080`. No reverse proxy
+needed. Cookies have `Secure` removed so plain-HTTP localhost works.
+
+**Non-local via TLS reverse proxy** — for any access beyond the host.
+Keep `CONTROLLER_SECURE_COOKIE=true` (default) and put Caddy / nginx /
+Tailscale Funnel in front. Cookies are `Secure; SameSite=Strict`, so
+browsers refuse to round-trip the session over plain HTTP to anything
+other than `localhost`.
+
+Game UDP/TCP ports (`9231+` / `9232+`) don't need TLS — players connect
+direct to those via the router port-forward. Only the admin/control
+plane is gated by HTTPS in the non-local pattern.
 
 ## Build from source (without Docker)
 

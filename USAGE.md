@@ -19,8 +19,8 @@ brings the stack up.
 | Linux host with Docker 24+ and the Compose v2 plugin | runs the stack |
 | Steam account that owns Assetto Corsa Competizione | accServer.exe download |
 | `steamcmd` on the host (or any other box) | fetch the Windows binary |
-| Public domain + TLS reverse proxy (Caddy / nginx / Tailscale Funnel) | sessions need HTTPS |
 | Router port-forward: TCP `9232+` and UDP `9231+` to the host | players connect |
+| Public domain + TLS reverse proxy (Caddy / nginx / Tailscale Funnel) | ONLY if you want non-local admin access — local-only is fine without one |
 
 ```bash
 # Arch
@@ -101,9 +101,32 @@ infrastructure.
 
 ---
 
-## 4. Stand up a TLS reverse proxy
+## 4. Access path — pick ONE
 
-Required — sessions use `Secure; SameSite=Strict` cookies. Pick one:
+The controller binds `127.0.0.1:<port>` only. Two supported access
+patterns:
+
+### Option A — Local-only (no reverse proxy)
+
+Fine for a single-operator deploy where the admin UI is reached
+from the same host (SSH tunnel + localhost browser, or running ACC on
+the same box). In `docker/.env`:
+
+```
+CONTROLLER_SECURE_COOKIE=false
+```
+
+Then visit `http://localhost:<port>` (default `8080`). Browsers drop
+`Secure` cookies on plain HTTP, so the flag must be off OR the
+hostname must be `localhost` exactly. Restart with
+`docker compose up -d controller` after the .env edit.
+
+### Option B — Public domain via TLS reverse proxy
+
+Required for any non-local access (browsers don't send `Secure`
+cookies over plaintext to non-`localhost` hosts). Keep
+`CONTROLLER_SECURE_COOKIE=true` (the default) and front the controller
+with one of:
 
 **Caddy** (auto-HTTPS):
 ```
@@ -120,6 +143,10 @@ tailscale funnel --bg 8080
 
 **nginx**: see [`docker/README.md`](docker/README.md#reverse-proxy-requirement-mandatory-for-any-non-local-access)
 for the snippet.
+
+Game UDP/TCP ports (`9231+` / `9232+`) don't need TLS — players
+connect direct to those via the router port-forward. Only the
+admin/control plane is gated by HTTPS.
 
 ---
 

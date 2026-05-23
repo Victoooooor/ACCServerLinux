@@ -1122,6 +1122,36 @@ TEST(InstanceServiceFreeHelpers, IsValidInstanceNameMatchesAuthPolicy)
     EXPECT_FALSE(isValidInstanceName(std::string(65, 'a')));
 }
 
+// Security N3 — isValidInstanceIdForUrl is the SSRF gate at every wake-
+// proxy URL construction. Anything that would let an attacker substitute
+// a different bridge host (path traversal, hostname injection,
+// percent-encoded escapes, IPs, internal service names) MUST be rejected.
+TEST(InstanceServiceFreeHelpers, IsValidInstanceIdForUrlAcceptsOnlyUuidV4Shape)
+{
+    // A real generated UUID is the only acceptable input.
+    const std::string ok = generateInstanceUuid();
+    ASSERT_EQ(ok.size(), 36u);
+    EXPECT_TRUE(isValidInstanceIdForUrl(ok));
+
+    // Reject every shape mutation we can think of.
+    EXPECT_FALSE(isValidInstanceIdForUrl(""));
+    EXPECT_FALSE(isValidInstanceIdForUrl("acc-controller"));        // service name
+    EXPECT_FALSE(isValidInstanceIdForUrl("127.0.0.1"));             // ip
+    EXPECT_FALSE(isValidInstanceIdForUrl("../" + ok));              // traversal
+    EXPECT_FALSE(isValidInstanceIdForUrl(ok + ":9091/evil"));       // port + path injection
+    EXPECT_FALSE(isValidInstanceIdForUrl(ok.substr(0, 35)));        // 35 chars
+    EXPECT_FALSE(isValidInstanceIdForUrl(ok + "0"));                // 37 chars
+    EXPECT_FALSE(isValidInstanceIdForUrl(
+        "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA"));                   // uppercase
+    EXPECT_FALSE(isValidInstanceIdForUrl(
+        "00000000_0000_0000_0000_000000000000"));                   // wrong sep
+    EXPECT_FALSE(isValidInstanceIdForUrl(
+        "00000000-0000-0000-0000-00000000000g"));                   // non-hex digit
+    // The "." that would normally appear in an SSRF target host is rejected.
+    EXPECT_FALSE(isValidInstanceIdForUrl(
+        "00000000.0000.0000.0000.000000000000"));
+}
+
 // =========================================================================
 // H1 — Resource limits (audit-security-selfhosted.md)
 // =========================================================================

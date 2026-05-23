@@ -82,13 +82,26 @@ struct SidecarConfig {
     std::string wakeCallbackUrl;
 
     // Per-instance token the wake-proxy includes in the X-Lazytainer-Token
-    // header on every callback POST. The controller checks it against
-    // `instances.internal_token` and 401s on mismatch. Generated and
-    // persisted by InstanceService::create(); rotated when the instance
-    // is recreated (sidecar + ACC container both destroyed and respawned
-    // with a fresh token). Empty -> callback accepted only for legacy
-    // NULL-token rows (pre-0002 migration).
+    // header on every callback POST (sidecar -> controller direction).
+    // The controller checks it against `instances.internal_token` and
+    // 401s on mismatch. Generated and persisted by InstanceService::
+    // create(); rotated when the instance is recreated (sidecar + ACC
+    // container both destroyed and respawned with a fresh token). Empty
+    // -> callback accepted only for legacy NULL-token rows (pre-0002
+    // migration).
     std::string callbackToken;
+
+    // SECOND per-instance token — gates the REVERSE direction
+    // (controller -> sidecar). The wake-proxy's control_http server at
+    // :9091 validates the inbound `X-Lazytainer-Token` against this
+    // value; the controller sends `controlToken` (NOT `callbackToken`)
+    // in notifyWakeProxyControl. Splitting the two directions closes
+    // the confused-deputy from the 2026-05-23 review: an attacker
+    // observing the sidecar -> controller token cannot use it to drive
+    // a force-pause/wake on any instance. Empty -> no env emitted,
+    // wake-proxy's control endpoint stays disabled (legacy pre-0003
+    // behaviour where the relay's own idle path was the only driver).
+    std::string controlToken;
 
     // Docker bridge network the wake-proxy and its paired ACC instance
     // share. The proxy resolves acc-instance-<id> via Docker DNS on this

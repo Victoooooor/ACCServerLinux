@@ -15,33 +15,33 @@ constexpr std::string_view kSqlInsert =
     "INSERT INTO instances("
     " id, name, container_id, sidecar_container_id, udp_port, tcp_port, "
     " status, created_at, updated_at, config_dir, owner_user_id, "
-    " internal_token) "
-    "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12);";
+    " internal_token, control_token) "
+    "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13);";
 
 constexpr std::string_view kSqlUpdate =
     "UPDATE instances SET "
     " name = ?2, container_id = ?3, sidecar_container_id = ?4, "
     " udp_port = ?5, tcp_port = ?6, status = ?7, "
     " created_at = ?8, updated_at = ?9, config_dir = ?10, "
-    " owner_user_id = ?11, internal_token = ?12 "
+    " owner_user_id = ?11, internal_token = ?12, control_token = ?13 "
     "WHERE id = ?1;";
 
 constexpr std::string_view kSqlFindById =
     "SELECT id, name, container_id, sidecar_container_id, udp_port, "
     "       tcp_port, status, created_at, updated_at, config_dir, "
-    "       owner_user_id, internal_token "
+    "       owner_user_id, internal_token, control_token "
     "FROM instances WHERE id = ?1;";
 
 constexpr std::string_view kSqlFindByName =
     "SELECT id, name, container_id, sidecar_container_id, udp_port, "
     "       tcp_port, status, created_at, updated_at, config_dir, "
-    "       owner_user_id, internal_token "
+    "       owner_user_id, internal_token, control_token "
     "FROM instances WHERE name = ?1;";
 
 constexpr std::string_view kSqlList =
     "SELECT id, name, container_id, sidecar_container_id, udp_port, "
     "       tcp_port, status, created_at, updated_at, config_dir, "
-    "       owner_user_id, internal_token "
+    "       owner_user_id, internal_token, control_token "
     "FROM instances ORDER BY created_at ASC, id ASC;";
 
 constexpr std::string_view kSqlDelete =
@@ -67,6 +67,7 @@ InstanceRow parseInstanceRow(Statement& s)
     r.configDir          = s.columnText(9);
     r.ownerUserId        = s.columnOptInt(10);
     r.internalToken      = s.columnOptText(11);
+    r.controlToken       = s.columnOptText(12);
     return r;
 }
 
@@ -85,6 +86,7 @@ void bindCommonColumns(Statement& s, const InstanceRow& i, int startIdx)
     s.bindText   (startIdx + 8, i.configDir);
     s.bindOptInt (startIdx + 9, i.ownerUserId);
     s.bindOptText(startIdx + 10, i.internalToken);
+    s.bindOptText(startIdx + 11, i.controlToken);
 }
 
 }  // namespace

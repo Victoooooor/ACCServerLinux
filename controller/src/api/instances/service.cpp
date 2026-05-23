@@ -540,12 +540,25 @@ drogon::Task<InstanceDetail> InstanceService::create(
     const std::string id = generateInstanceUuid();
     const fs::path    cfgDir = configDirFor(deps_.configRoot, id);
 
-    // Per-instance callback bearer. Persisted on the DB row and handed to
-    // the sidecar via env (LAZYTAINER_CALLBACK_TOKEN). Every pause/wake
-    // callback the fork emits carries this in the X-Lazytainer-Token
-    // header; the controller validates against the row before mutating
-    // state. 256-bit entropy = brute-force is not a concern.
+    // Two distinct per-instance bearer tokens. Both 256-bit, persisted on
+    // the DB row, handed to the sidecar via separate env vars.
+    //
+    //   callbackToken  — sidecar -> controller. Goes out in the sidecar's
+    //                    LAZYTAINER_CALLBACK_TOKEN env; the wake-proxy
+    //                    sends it as X-Lazytainer-Token on every
+    //                    /api/internal/.../pause|wake POST. Stored in
+    //                    `instances.internal_token`.
+    //   controlToken   — controller -> sidecar. Sent by the controller in
+    //                    notifyWakeProxyControl's X-Lazytainer-Token
+    //                    header; the wake-proxy's control_http server
+    //                    validates against its WAKE_PROXY_CONTROL_TOKEN
+    //                    env. Stored in `instances.control_token`
+    //                    (migration 0003). Splitting the two directions
+    //                    closes the confused-deputy (security review N5,
+    //                    2026-05-23): observing one token cannot enable
+    //                    replay against the reverse endpoint.
     const std::string callbackToken = generateCallbackToken();
+    const std::string controlToken  = generateCallbackToken();
 
     // Merge requested port pair into the config so the on-disk
     // configuration.json matches what the container actually binds.
@@ -624,6 +637,7 @@ drogon::Task<InstanceDetail> InstanceService::create(
                     deps_.controllerInternalUrl
                     + "/api/internal/instances/" + id + "/wake";
                 scfg.callbackToken = callbackToken;
+                scfg.controlToken  = controlToken;
             }
             if (req.idleTimeoutSeconds.has_value()) {
                 scfg.inactiveTimeout =
@@ -737,6 +751,7 @@ drogon::Task<InstanceDetail> InstanceService::create(
             row.configDir          = cfgDir.string();
             row.ownerUserId        = ownerUserId;
             row.internalToken      = callbackToken;
+            row.controlToken       = controlToken;
             acc::db::insertInstance(*conn, row);
 
             InstanceDetail detail;
@@ -790,13 +805,15 @@ drogon::Task<InstanceDetail> InstanceService::create(
 }
 
 namespace {
-// Forward declaration so start() can fire the same wake-proxy notifier that
-// pause()/wake() use (the full definition lives below to keep its long
-// rationale comment next to the only other callers). See that block for the
-// fire-and-tolerant semantics and token model.
+// Forward declarations so start() can fire the same wake-proxy notifier
+// that pause()/wake() use (the full definitions live below to keep their
+// long rationale comments next to the other callers). See that block for
+// the fire-and-tolerant semantics and token model. `isValidInstanceIdForUrl`
+// is public (declared in service.hpp) so it has no forward decl here.
 drogon::Task<void> notifyWakeProxyControl(std::string instanceId,
                                           std::string token,
                                           std::string verb);
+std::string pickControlToken(const acc::db::InstanceRow& row);
 }  // namespace
 
 drogon::Task<void> InstanceService::start(std::string_view id)
@@ -849,12 +866,35 @@ drogon::Task<void> InstanceService::start(std::string_view id)
     //   wake-proxy-<id>:9091 on the bridge, errors logged + swallowed by
     //   notifyWakeProxyControl. Guarded by lobbyKeepaliveEnabled +
     //   internalToken so we don't time out against non-keepalive sidecars.
-    if (deps_.lobbyKeepaliveEnabled && row->internalToken.has_value()) {
-        co_await notifyWakeProxyControl(std::string{id},
-                                         *row->internalToken,
-                                         "wake");
+    if (deps_.lobbyKeepaliveEnabled) {
+        if (auto tok = pickControlToken(*row); !tok.empty()) {
+            co_await notifyWakeProxyControl(std::string{id},
+                                             std::move(tok),
+                                             "wake");
+        }
     }
     co_return;
+}
+
+// isValidInstanceIdForUrl — declared in service.hpp; the perimeter check
+// for every wake-proxy URL construction. instanceId is server-generated
+// UUID v4 (RAND_bytes -> RFC 4122 string) so in practice it only contains
+// [0-9a-f-], but a defensive recheck avoids a future SSRF if any other
+// code path ever feeds non-UUID strings here (security review N3,
+// 2026-05-23). Constraint matches RFC 4122 v4 shape: 36 chars, lowercase
+// hex + four dashes at the canonical positions.
+bool isValidInstanceIdForUrl(std::string_view id)
+{
+    if (id.size() != 36) return false;
+    for (std::size_t i = 0; i < id.size(); ++i) {
+        const char c = id[i];
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (c != '-') return false;
+        } else if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+            return false;
+        }
+    }
+    return true;
 }
 
 namespace {
@@ -867,13 +907,19 @@ namespace {
 // Fire-and-tolerant: HTTP errors are logged + swallowed because (a) the DB
 // transition has already succeeded, and (b) the wake-proxy's own idle
 // detection eventually self-heals. Token-gated server-side (see
-// udp-wake-proxy/control_http.go); we forward the per-instance internal
-// token in X-Lazytainer-Token, the same value the sidecar already trusts
-// for the opposite direction.
+// udp-wake-proxy/control_http.go); we forward the per-instance CONTROL
+// token in X-Lazytainer-Token (distinct from internalToken — see N5).
 drogon::Task<void> notifyWakeProxyControl(std::string instanceId,
                                           std::string token,
                                           std::string verb)
 {
+    if (!isValidInstanceIdForUrl(instanceId)) {
+        // Reject before constructing any URL. A malformed id here should
+        // never happen in production (UUIDs are server-generated) but a
+        // defensive bail prevents any future SSRF from a poisoned DB row.
+        LOG_WARN << "notifyWakeProxyControl: rejecting non-UUID instanceId";
+        co_return;
+    }
     try {
         auto client = drogon::HttpClient::newHttpClient(
             "http://wake-proxy-" + instanceId + ":9091");
@@ -890,6 +936,24 @@ drogon::Task<void> notifyWakeProxyControl(std::string instanceId,
         LOG_WARN << "notifyWakeProxyControl " << verb << ": " << ex.what();
     }
     co_return;
+}
+
+// pickControlToken returns the bearer token the controller should present
+// when calling the wake-proxy's control endpoint. Prefer the dedicated
+// `controlToken` (migration 0003); fall back to `internalToken` for rows
+// created before the split — that legacy path still works because pre-0003
+// sidecars run with `WAKE_PROXY_CONTROL_TOKEN` env unset, and main.go's
+// fallback lets the relay accept `LAZYTAINER_CALLBACK_TOKEN` as the
+// control token too. Empty return => skip the notify entirely.
+std::string pickControlToken(const acc::db::InstanceRow& row)
+{
+    if (row.controlToken.has_value() && !row.controlToken->empty()) {
+        return *row.controlToken;
+    }
+    if (row.internalToken.has_value()) {
+        return *row.internalToken;
+    }
+    return {};
 }
 }  // namespace
 
@@ -920,10 +984,12 @@ drogon::Task<void> InstanceService::pause(std::string_view id)
     // Tell the wake-proxy to start the lobby-session heartbeat. Only fires
     // under keepalive — non-keepalive sidecars have no control HTTP server
     // and we'd just be timing out.
-    if (deps_.lobbyKeepaliveEnabled && row->internalToken.has_value()) {
-        co_await notifyWakeProxyControl(std::string{id},
-                                         *row->internalToken,
-                                         "pause");
+    if (deps_.lobbyKeepaliveEnabled) {
+        if (auto tok = pickControlToken(*row); !tok.empty()) {
+            co_await notifyWakeProxyControl(std::string{id},
+                                             std::move(tok),
+                                             "pause");
+        }
     }
     co_return;
 }
@@ -951,10 +1017,12 @@ drogon::Task<void> InstanceService::wake(std::string_view id)
 
     // Symmetric to pause(): release the keepalive heartbeat so accServer's
     // existing TCP to Kunos resumes pass-through forwarding.
-    if (deps_.lobbyKeepaliveEnabled && row->internalToken.has_value()) {
-        co_await notifyWakeProxyControl(std::string{id},
-                                         *row->internalToken,
-                                         "wake");
+    if (deps_.lobbyKeepaliveEnabled) {
+        if (auto tok = pickControlToken(*row); !tok.empty()) {
+            co_await notifyWakeProxyControl(std::string{id},
+                                             std::move(tok),
+                                             "wake");
+        }
     }
     co_return;
 }

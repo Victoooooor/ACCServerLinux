@@ -115,12 +115,25 @@ acc::docker::ContainerCreateSpec SidecarManager::buildSpec(
             std::string{"LAZYTAINER_PAUSE_CALLBACK_URL="} + cfg.pauseCallbackUrl);
     }
     // Per-instance bearer token the proxy includes in X-Lazytainer-Token on
-    // every callback. Security note (L1): visible via docker inspect — contained
-    // because the game container can no longer reach the socket-proxy once C1 is
-    // closed by de-host-net (bridge isolation). See audit-security-selfhosted.md.
+    // every OUTBOUND callback (sidecar -> controller). Security note (L1):
+    // visible via docker inspect — contained because the game container can
+    // no longer reach the socket-proxy once C1 is closed by de-host-net
+    // (bridge isolation). See audit-security-selfhosted.md.
     if (!cfg.callbackToken.empty()) {
         spec.env.emplace_back(
             std::string{"LAZYTAINER_CALLBACK_TOKEN="} + cfg.callbackToken);
+    }
+
+    // Per-instance bearer token the proxy's control_http server REQUIRES on
+    // every INBOUND POST /pause | /wake (controller -> sidecar). DISTINCT
+    // from callbackToken to close the confused-deputy: knowing one
+    // direction's token does not enable forging the other (security N5,
+    // audit 2026-05-23). When empty the wake-proxy's control_http startup
+    // path refuses to bind (see main.go: "WAKE_PROXY_CONTROL_LISTEN set but
+    // ...TOKEN empty — refusing"), preserving fail-closed semantics.
+    if (!cfg.controlToken.empty()) {
+        spec.env.emplace_back(
+            std::string{"WAKE_PROXY_CONTROL_TOKEN="} + cfg.controlToken);
     }
 
     // ---- Labels ----

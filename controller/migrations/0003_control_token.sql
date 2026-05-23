@@ -1,0 +1,30 @@
+-- SPDX-License-Identifier: MIT
+--
+-- 0003 — Per-instance CONTROL token (controller → sidecar direction).
+--
+-- Why a second token?
+--   The pre-existing `internal_token` (migration 0002) authenticates the
+--   wake-proxy → controller direction (POST /api/internal/instances/.../
+--   {pause,wake}). Commit 023bd14 added the REVERSE direction:
+--   controller → wake-proxy:9091/{pause,wake}, also gated by the same
+--   token. Reusing one shared value across both directions creates a
+--   confused-deputy: any party that ever observes the token in one
+--   direction can replay it in the other (security finding N5, audit
+--   2026-05-23).
+--
+--   This migration introduces a second 256-bit per-instance value
+--   dedicated to the controller → sidecar direction. The sidecar's
+--   control-http server validates the inbound header against
+--   control_token; the controller sends control_token (not
+--   internal_token) on its notifyWakeProxyControl calls. Knowing one
+--   token no longer lets you replay against the other endpoint.
+--
+-- Migration safety:
+--   ADD COLUMN with no DEFAULT — pre-existing rows get NULL. The
+--   controller's notify path (and the sidecar's control_http) skip
+--   gracefully when the column is NULL, just like the legacy NULL
+--   internal_token path does. On the next instance recreate, the
+--   service generates both tokens; once every row has a non-NULL
+--   control_token the gap is closed.
+
+ALTER TABLE instances ADD COLUMN control_token TEXT;

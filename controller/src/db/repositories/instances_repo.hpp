@@ -55,6 +55,17 @@ struct InstanceRow {
     // header for backward compat with pre-0002 sidecars.
     std::optional<std::string> internalToken;
 
+    // Bearer token the CONTROLLER includes in `X-Lazytainer-Token`
+    // when it POSTs the wake-proxy's /pause and /wake control
+    // endpoints (controller -> sidecar direction). Distinct from
+    // internalToken (sidecar -> controller direction) to close the
+    // confused-deputy in which one observed token enabled replay in
+    // the opposite direction. Migration 0003 adds the column; NULL
+    // on pre-0003 rows, in which case the controller logs a WARN
+    // and skips the controller -> sidecar notify (the sidecar's
+    // autonomous idle path keeps things consistent).
+    std::optional<std::string> controlToken;
+
     friend bool operator==(const InstanceRow&,
                            const InstanceRow&) = default;
 };

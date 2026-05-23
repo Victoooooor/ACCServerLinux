@@ -71,17 +71,24 @@ func main() {
 
 	// Optional: controller-driven pause/wake HTTP server. Lets a controller-
 	// initiated /pause (UI button) engage the relay's keepalive heartbeat too —
-	// not just the wake-proxy's own autonomous idle decision. Token-gated.
+	// not just the wake-proxy's own autonomous idle decision. Token-gated by
+	// WAKE_PROXY_CONTROL_TOKEN (distinct from LAZYTAINER_CALLBACK_TOKEN to
+	// close the confused-deputy described in security review N5). Falls back
+	// to LAZYTAINER_CALLBACK_TOKEN if the dedicated control token is unset
+	// — keeps legacy single-token deployments working until they recreate
+	// their instances and pick up the second token via the next migration.
 	ctrlListen := env("WAKE_PROXY_CONTROL_LISTEN", "") // e.g. "0.0.0.0:9091"
 	if ctrlListen != "" {
-		if token == "" {
-			log.Fatalf("control-http: WAKE_PROXY_CONTROL_LISTEN set but LAZYTAINER_CALLBACK_TOKEN empty — refusing to start an unauthenticated control endpoint")
+		ctrlToken := env("WAKE_PROXY_CONTROL_TOKEN", token)
+		if ctrlToken == "" {
+			log.Fatalf("control-http: WAKE_PROXY_CONTROL_LISTEN set but no token (WAKE_PROXY_CONTROL_TOKEN or LAZYTAINER_CALLBACK_TOKEN) — refusing to start an unauthenticated control endpoint")
 		}
-		s := newControlHTTP(ctrlListen, token, ctl)
+		s := newControlHTTP(ctrlListen, ctrlToken, ctl)
 		if err := s.Start(); err != nil {
 			log.Fatalf("control-http: %v", err)
 		}
-		log.Printf("control-http listening on %s", ctrlListen)
+		log.Printf("control-http listening on %s (split-token=%v)",
+			ctrlListen, ctrlToken != token)
 	}
 
 	if udpL != "" {

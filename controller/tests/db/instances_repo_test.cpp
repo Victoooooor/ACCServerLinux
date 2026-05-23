@@ -238,3 +238,53 @@ TEST(InstancesRepoTest, InternalTokenRoundTrip)
     ASSERT_TRUE(a2->internalToken.has_value());
     EXPECT_EQ(*a2->internalToken, "newtoken");
 }
+
+// Migration 0003 split the single internal_token into two columns. The
+// repo must round-trip BOTH independently, and NULL on either must
+// survive the round trip (legacy rows from pre-0003 deployments).
+TEST(InstancesRepoTest, ControlTokenRoundTrip)
+{
+    Fixture f;
+
+    // Row 1: pre-0003 row — only internal_token set; control_token NULL.
+    auto legacy = makeRow("ct-legacy", "ct-legacy", 9241, 9242);
+    legacy.containerId   = std::string{"c-ct-legacy"};
+    legacy.internalToken = std::string{"old-internal-token"};
+    // legacy.controlToken left as default std::nullopt.
+    acc::db::insertInstance(f.conn, legacy);
+
+    const auto a = acc::db::findInstanceById(f.conn, "ct-legacy");
+    ASSERT_TRUE(a.has_value());
+    EXPECT_FALSE(a->controlToken.has_value())
+        << "pre-0003 rows should round-trip with control_token NULL";
+    ASSERT_TRUE(a->internalToken.has_value());
+    EXPECT_EQ(*a->internalToken, "old-internal-token");
+
+    // Row 2: post-0003 row — distinct internal_token and control_token.
+    auto both = makeRow("ct-both", "ct-both", 9243, 9244);
+    both.containerId   = std::string{"c-ct-both"};
+    both.internalToken = std::string{"internal-aaaa"};
+    both.controlToken  = std::string{"control-zzzz"};
+    acc::db::insertInstance(f.conn, both);
+
+    const auto b = acc::db::findInstanceById(f.conn, "ct-both");
+    ASSERT_TRUE(b.has_value());
+    ASSERT_TRUE(b->internalToken.has_value());
+    ASSERT_TRUE(b->controlToken.has_value());
+    EXPECT_EQ(*b->internalToken, "internal-aaaa");
+    EXPECT_EQ(*b->controlToken,  "control-zzzz");
+    // Critical: the two tokens are NOT mixed up by parseInstanceRow.
+    EXPECT_NE(*b->internalToken, *b->controlToken);
+
+    // Update path: backfill a control_token on the legacy row.
+    auto upgraded = *a;
+    upgraded.controlToken = std::string{"backfilled-control"};
+    EXPECT_TRUE(acc::db::updateInstance(f.conn, upgraded));
+    const auto a2 = acc::db::findInstanceById(f.conn, "ct-legacy");
+    ASSERT_TRUE(a2.has_value());
+    ASSERT_TRUE(a2->controlToken.has_value());
+    EXPECT_EQ(*a2->controlToken, "backfilled-control");
+    // internal_token must remain unchanged on this update path.
+    ASSERT_TRUE(a2->internalToken.has_value());
+    EXPECT_EQ(*a2->internalToken, "old-internal-token");
+}

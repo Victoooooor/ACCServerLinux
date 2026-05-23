@@ -426,6 +426,13 @@ private:
 // Matches the auth/endpoints.cpp username policy. Public for tests.
 [[nodiscard]] bool isValidInstanceName(std::string_view name);
 
+// Validate that a string is a canonical RFC 4122 v4 UUID (36 chars,
+// lowercase hex + four dashes). Used at the perimeter of every
+// wake-proxy URL construction so a future code path that ever surfaced a
+// non-UUID `instanceId` cannot turn into an SSRF on the acc-instances
+// bridge (security review N3, 2026-05-23). Public for tests.
+[[nodiscard]] bool isValidInstanceIdForUrl(std::string_view id);
+
 // Merge "leave password unchanged" sentinel values from an incoming PUT
 // body into the existing on-disk SettingsConfig. The contract is:
 //   * incoming.<pw> empty  -> overwrite with existing.<pw>

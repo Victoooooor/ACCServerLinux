@@ -19,7 +19,7 @@ brings the stack up.
 | Linux host with Docker 24+ and the Compose v2 plugin | runs the stack |
 | Steam account that owns Assetto Corsa Competizione | accServer.exe download |
 | `steamcmd` on the host (or any other box) | fetch the Windows binary |
-| Router port-forward: TCP `9232+` and UDP `9231+` to the host | players connect |
+| Router port-forward for ACC game ports (see §1.5 below) | players connect from the internet |
 | Public domain + TLS reverse proxy (Caddy / nginx / Tailscale Funnel) | ONLY if you want non-local admin access — local-only is fine without one |
 
 ```bash
@@ -48,6 +48,35 @@ The helper runs SteamCMD with the Windows platform override, drops
 `accServer.exe` under `./server/server/`, and writes the absolute path
 into `docker/.env` so compose picks it up. Re-runnable; pass `--force`
 to wipe + redownload. Steam Guard prompts in-terminal.
+
+---
+
+## 1.5 Router port-forward (game ports only)
+
+Players reach the server over UDP + TCP directly — no NAT-traversal,
+no relay. Forward the following from your public IP to the host:
+
+| Port range | Proto | Used by | Required? |
+|---|---|---|---|
+| `9231`, `9233`, `9235`, … | **UDP** | gameplay datagrams (one port per instance) | ✅ |
+| `9232`, `9234`, `9236`, … | **TCP** | join handshake (Steam game-server-login) | ✅ |
+| `8999` | UDP | `serverList.json` LAN-discovery distribution (handbook §III.3.1) | optional |
+
+The controller's port allocator (`instances_repo.cpp::allocateNextPortPair`)
+hands out the lowest free pair starting at `(9231/9232)` with step 2,
+so for N instances you forward:
+
+```
+UDP  9231 — (9231 + 2*(N-1))
+TCP  9232 — (9232 + 2*(N-1))
+```
+
+Sane default: forward `UDP 9231-9330` + `TCP 9232-9330` once — covers up
+to 50 instances without ever touching the router again.
+
+The admin/control plane (HTTP on `127.0.0.1:<port>`) does NOT need to be
+forwarded. It either stays local (§4 Option A) or sits behind a TLS
+reverse proxy you publish on TCP 443 (§4 Option B).
 
 ---
 

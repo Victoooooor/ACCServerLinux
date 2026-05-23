@@ -789,6 +789,16 @@ drogon::Task<InstanceDetail> InstanceService::create(
     std::rethrow_exception(failure);
 }
 
+namespace {
+// Forward declaration so start() can fire the same wake-proxy notifier that
+// pause()/wake() use (the full definition lives below to keep its long
+// rationale comment next to the only other callers). See that block for the
+// fire-and-tolerant semantics and token model.
+drogon::Task<void> notifyWakeProxyControl(std::string instanceId,
+                                          std::string token,
+                                          std::string verb);
+}  // namespace
+
 drogon::Task<void> InstanceService::start(std::string_view id)
 {
     auto conn = deps_.connectionFactory();
@@ -819,6 +829,30 @@ drogon::Task<void> InstanceService::start(std::string_view id)
     // the hook isn't wired (unit tests).
     if (deps_.onInstanceStarted) {
         deps_.onInstanceStarted(std::string{id}, *row->containerId);
+    }
+
+    // Reset the wake-proxy's relay state on every start. Rationale:
+    //
+    //   Stop while paused → `relay.paused` stays true (we don't unwind it in
+    //   stop(), to preserve the verified-working stop teardown sequence:
+    //   docker stop → ACC's TCP closes → relay's upstream pump exits → Kunos
+    //   drops the listing). Then on a subsequent start(), accServer opens a
+    //   fresh TCP (DNAT'd into the relay) → relay.handle() Dials a fresh
+    //   upstream to Kunos. But with `relay.paused` still true,
+    //   `copyUpstreamToClient` silently drops bytes from Kunos — including
+    //   the 4-byte registration ack — which can stall accServer's fresh
+    //   registration handshake until some other inbound traffic flips the
+    //   flag back via OnInbound.
+    //
+    //   Firing the wake notifier here is idempotent (Wake/ForceWake are
+    //   no-ops when already not-paused) and cheap — a 4s-budget POST to
+    //   wake-proxy-<id>:9091 on the bridge, errors logged + swallowed by
+    //   notifyWakeProxyControl. Guarded by lobbyKeepaliveEnabled +
+    //   internalToken so we don't time out against non-keepalive sidecars.
+    if (deps_.lobbyKeepaliveEnabled && row->internalToken.has_value()) {
+        co_await notifyWakeProxyControl(std::string{id},
+                                         *row->internalToken,
+                                         "wake");
     }
     co_return;
 }

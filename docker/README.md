@@ -110,6 +110,47 @@ A non-technical user only needs:
   account for your expected concurrent user count, or terminate auth directly
   on the controller port and enforce IP-based limits at the proxy layer instead.
 
+### Multi-tenant hardening — inter-container traffic on `acc-instances`
+
+By default the `acc-instances` Docker bridge allows traffic between all
+containers attached to it (Docker's `enable_icc=true` default). The controller,
+every game container, every wake-proxy sidecar, and every netholder share this
+bridge — they can ARP-scan, port-scan, and connect to each other freely.
+
+For a single-tenant deployment (one operator's leagues + drivers) this is fine:
+the only containers on the bridge are ones the operator's own controller
+spawned. **For a multi-tenant deployment** (different leagues, friend's
+servers, or a hosting service), an attacker who compromises one ACC instance
+can reach peer instances' wake-proxy listeners or game ports directly. The
+2026-05-23 security review flagged this in findings **N1**/**N2** (Kunos
+relay + control-http bind on `0.0.0.0` within the shared bridge).
+
+Two layers of mitigation are already in place:
+
+* The Kunos relay accept loop **rejects** TCP from any source other than its
+  paired netholder's bridge IP (peer-allowlist check in `udp-wake-proxy/
+  kunos.go::peerAllowed`). DNS-resolved per accept, fails closed on resolver
+  errors.
+* The control-http endpoint is **token-gated** with a distinct per-instance
+  `control_token` (migration 0003) — knowing the sidecar→controller token
+  does not enable replay against the reverse direction.
+
+If you need stronger defense, restrict inter-container traffic with one of:
+
+1. **Disable ICC on a per-instance bridge.** Give each instance its own
+   bridge (`acc-instance-<uuid>`) with `enable_icc=false`, joined only by
+   that instance's netholder + wake-proxy + game container. The controller
+   still joins a separate `controller-net` bridge to talk to socket-proxy
+   and reach each instance's wake-proxy via a dedicated alias. This requires
+   non-trivial changes to the controller's container-spec builder; not
+   shipped today, documented for operators who want to add it.
+2. **Add a firewall rule on the bridge interface.** `iptables -I DOCKER-USER
+   -i br-<acc-instances-id> -o br-<acc-instances-id> -j DROP` blocks all
+   inter-container traffic on that bridge, then explicitly ACCEPT the
+   controller's flows. Less granular but works without code changes.
+
+Neither option is required for the typical self-hosted deployment.
+
 ### Reverse-proxy requirement (mandatory for any non-local access)
 
 The controller is bound to **loopback only** (`127.0.0.1:<port>`). This is

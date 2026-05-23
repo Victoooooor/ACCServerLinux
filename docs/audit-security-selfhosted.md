@@ -57,6 +57,21 @@ rearchitecture.
 | ⚪ Low | L3 | Docs | README + Dockerfile comments drift from reality (security-relevant) | fixed |
 | ⚪ Low | L4 | Ops | No HEALTHCHECK on acc-server-wine; WS instance-id charset unconstrained | open |
 
+### Round 2 — 2026-05-23 review (N1–N6, P1–P9)
+
+| Sev | ID | Area | Issue | Status |
+|-----|----|------|-------|--------|
+| 🟠 | N1 | Wake-proxy | Kunos relay listened on `0.0.0.0:9090` of the `acc-instances` bridge — any peer container could MITM the lobby session | **FIXED** — `KunosRelay.peerAllowed` (`udp-wake-proxy/kunos.go`) restricts accept to DNS-resolved `PROXY_UPSTREAM_HOST`; commit `ff4cd10` |
+| 🟠 | N2 | Wake-proxy | Control-http on `0.0.0.0:9091`; only token-gating defended the surface | **PARTIAL** — control HTTP still binds the broader interface but now uses a SEPARATE per-instance `control_token` (N5 fix). ICC tightening documented in `docker/README.md` |
+| 🟡 | N3 | Controller | `instanceId` interpolated into wake-proxy URL without revalidation | **FIXED** — `isValidInstanceIdForUrl` gate enforces RFC 4122 v4 shape at every URL site; commit `ca85808` |
+| 🟡 | N4 | Supply | `CONTROLLER_NETHOLDER_IMAGE` + `CONTROLLER_IPTABLES_INIT_IMAGE` default to tags, not digests; a typo or registry compromise yields a privileged image | **NOTED** — digest-pin recommendation added to `USAGE.md` + `acc-iptables-init/README.md`; controller does not enforce it |
+| 🟡 | N5 | Auth | Single token used in BOTH controller↔sidecar directions (confused-deputy) | **FIXED** — migration 0003 adds `control_token`; sidecar reads `WAKE_PROXY_CONTROL_TOKEN` (falling back to legacy `LAZYTAINER_CALLBACK_TOKEN` for pre-0003 rows); commit `ca85808` |
+| 🟡 | N6 | Exposure | `CONTROLLER_LISTEN` defaults `0.0.0.0:8080` inside container; bridge peers can reach login API | **NOTED** — compose still publishes only on loopback at host level; the in-container `0.0.0.0` is needed so wake-proxy callbacks reach `acc-controller:8080`. ICC mitigation documented as the structural fix |
+
+Performance items P1, P2, P3, P4, P6, P7 implemented (commits `ff4cd10`,
+`d9be3d7`, `ced2ae5`). P5 (background audit writer) and P8 (event-bus
+shared_ptr fanout) reviewed and deferred — see commit `d9be3d7`'s body.
+
 ---
 
 ## 🔴 C1 — Game container → Docker socket-proxy → host root

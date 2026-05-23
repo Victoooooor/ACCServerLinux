@@ -40,6 +40,27 @@ cd acc-iptables-init
 docker build -t acc-iptables-init:latest .
 ```
 
+### Pin the image by digest (recommended)
+
+This container is the ONLY one in the stack that runs with `NET_ADMIN`
+in a netns the long-lived game container also joins. A typo'd image
+name or a compromised registry sourcing `acc-iptables-init:latest`
+would slot a malicious image into that privileged slot. Pin the image
+the controller pulls by SHA-256 digest in `docker/.env`:
+
+```sh
+# After building locally:
+docker images --digests acc-iptables-init
+
+# Then in docker/.env:
+CONTROLLER_IPTABLES_INIT_IMAGE=acc-iptables-init@sha256:<digest>
+```
+
+The netholder image (`alpine:3.21`) and the wake-proxy image
+(`acc-wake-proxy:latest`) deserve the same treatment for the same
+reason — they sit on the trust path that the keepalive overlay relies
+on. See [`../USAGE.md` §2](../USAGE.md#2-build-the-per-instance-images).
+
 ## Manual smoke test
 
 ```sh

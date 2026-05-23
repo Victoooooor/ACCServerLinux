@@ -67,6 +67,22 @@ docker build -t acc-iptables-init:latest .
 cd ..
 ```
 
+**Supply-chain hardening (recommended for public deploys):** the
+keepalive overlay runs two short-lived images with extra privilege —
+the netholder (`alpine:3.21`) and `acc-iptables-init` (root + NET_ADMIN
+in a shared netns). A typo in the image name or a compromised registry
+would slot a malicious image into that privileged slot. Pin both by
+SHA-256 digest in `docker/.env` once you have the values you trust:
+
+```bash
+docker pull alpine:3.21 && docker inspect --format='{{index .RepoDigests 0}}' alpine:3.21
+docker images --digests acc-iptables-init   # local build digest
+
+# Then in docker/.env, e.g.:
+#   CONTROLLER_NETHOLDER_IMAGE=alpine@sha256:<the digest>
+#   CONTROLLER_IPTABLES_INIT_IMAGE=acc-iptables-init@sha256:<the digest>
+```
+
 ---
 
 ## 3. Configure `.env`

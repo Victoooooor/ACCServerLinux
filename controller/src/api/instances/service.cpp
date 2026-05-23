@@ -238,10 +238,19 @@ acc::docker::ContainerCreateSpec buildAccContainerSpec(
     // sidecar (Task 8); the instance is unexposed on the host.
     // ExposedPorts lets `docker ps` surface the right values to operators.
     spec.networkMode = std::string{instanceNetwork};
-    spec.exposedPorts = {
-        {udpPort, "udp"},
-        {tcpPort, "tcp"},
-    };
+    // Docker rejects `ExposedPorts` when NetworkMode shares another container's
+    // netns (`container:<name>`) — the netns owner (netholder) declares the
+    // ports if anyone needs them. In the classic bridged case we still set
+    // exposedPorts so `docker ps` surfaces the right values to operators.
+    const bool sharedNetns =
+        instanceNetwork.substr(0, std::string_view{"container:"}.size())
+            == "container:";
+    if (!sharedNetns) {
+        spec.exposedPorts = {
+            {udpPort, "udp"},
+            {tcpPort, "tcp"},
+        };
+    }
     // Instance has NO host portBindings — the proxy publishes instead.
 
     // Mount the per-instance config dir RW into the standard accServer

@@ -158,6 +158,13 @@ services:
       # it does NOT require a loopback peer for token-bearing rows — any
       # peer presenting the correct X-Lazytainer-Token header is accepted.
       CONTROLLER_INTERNAL_URL: ${CONTROLLER_INTERNAL_URL:-http://acc-controller:8080}
+      # --- Lobby-session keepalive (opt-in) -----------------------------------
+      # When true, new instances get a netholder pause container + iptables-init
+      # that redirects accServer's outbound TCP to Kunos:909 into the wake-proxy.
+      # See acc-iptables-init/README.md and udp-wake-proxy/kunos.go.
+      CONTROLLER_LOBBY_KEEPALIVE_ENABLED: ${CONTROLLER_LOBBY_KEEPALIVE_ENABLED:-false}
+      CONTROLLER_NETHOLDER_IMAGE: ${CONTROLLER_NETHOLDER_IMAGE:-alpine:3.21}
+      CONTROLLER_IPTABLES_INIT_IMAGE: ${CONTROLLER_IPTABLES_INIT_IMAGE:-acc-iptables-init:latest}
     volumes:
       # SQLite DB lives here. Survives `docker compose down`, dies on `down -v`.
       - controller-db:/var/lib/controller/data

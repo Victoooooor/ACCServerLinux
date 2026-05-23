@@ -91,6 +91,12 @@ acc::docker::ContainerCreateSpec SidecarManager::buildSpec(
         std::string{"PROXY_UPSTREAM_UDP="}  + portAsString(cfg.udpPort),
         std::string{"PROXY_UPSTREAM_TCP="}  + portAsString(cfg.tcpPort),
         std::string{"PROXY_IDLE_TIMEOUT="}  + secondsAsString(cfg.inactiveTimeout),
+        // KUNOS_RELAY_LISTEN enables the lobby-session keepalive on a separate
+        // TCP listener inside the sidecar. The matching instance-side iptables
+        // OUTPUT DNAT (set up by the acc-server-wine entrypoint) redirects
+        // accServer's outbound to Kunos:909 here. Port 9090 is bridge-only —
+        // never published on the host. See udp-wake-proxy/kunos.go.
+        std::string{"KUNOS_RELAY_LISTEN=0.0.0.0:9090"},
     };
     if (!cfg.wakeCallbackUrl.empty()) {
         spec.env.emplace_back(

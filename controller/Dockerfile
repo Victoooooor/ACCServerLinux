@@ -93,7 +93,12 @@ FROM debian:12-slim AS runtime
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-# Runtime-only shared libs. Keep this list narrow.
+# Runtime-only shared libs + the bare-minimum tools the container's own
+# HEALTHCHECK needs. `wget` (~500 KB, ~250 KB compressed) is the only
+# non-library here — used by docker/compose.yml's healthcheck:
+#   wget -qO- --tries=1 --timeout=4 http://127.0.0.1:8080/health
+# Without it the in-container check exits 127 (command not found) and
+# the container reports "unhealthy" even though the API is fine.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
         libbrotli1 \
@@ -103,6 +108,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libsqlite3-0 \
         libssl3 \
         libuuid1 \
+        wget \
         zlib1g \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 1000 controller \

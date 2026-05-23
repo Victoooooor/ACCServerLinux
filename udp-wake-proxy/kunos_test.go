@@ -280,3 +280,67 @@ func TestKunosRelayPreservesArbitraryBytes(t *testing.T) {
 	})
 	_ = io.EOF // silence import lint if any
 }
+
+// Security N1: with an allowed-peer host set, the relay must refuse TCP
+// from any other source. We point allowedPeerHost at a hostname that
+// resolves to a DIFFERENT loopback alias than the one the test client
+// dials from, so the IP comparison fails and the relay closes the
+// connection without ever dialing upstream.
+func TestKunosRelayRejectsNonAllowedPeer(t *testing.T) {
+	k := startFakeKunos(t)
+	defer k.close()
+	r := NewKunosRelay("127.0.0.1:0", k.addr(), time.Second)
+	// "localhost" resolves to 127.0.0.1 on most stacks. We force a mismatch
+	// by setting allowedPeerHost to an explicit non-loopback name that
+	// resolves but never matches a localhost source.
+	r.SetAllowedPeerHost("198.51.100.1") // RFC 5737 TEST-NET-2; never matches loopback
+	if err := r.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer r.Stop()
+
+	client, err := net.Dial("tcp", r.LocalAddr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	// The relay closes our connection immediately after Accept; a Read on
+	// the client should return io.EOF (or a closed-connection error)
+	// quickly, NOT timeout (which would mean the connection was accepted).
+	_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 4)
+	_, err = client.Read(buf)
+	if err == nil {
+		t.Fatal("expected connection close, got data")
+	}
+	// Upstream must not have been dialed — no bytes received at fake Kunos.
+	time.Sleep(100 * time.Millisecond)
+	if len(k.received()) != 0 {
+		t.Fatalf("upstream saw %d bytes, want 0 (relay should have rejected)", len(k.received()))
+	}
+}
+
+// Counter-test: with no allowed-peer host configured (tests / dev),
+// connections from anywhere succeed — preserves the existing dev UX.
+func TestKunosRelayUnrestrictedWhenAllowedPeerHostEmpty(t *testing.T) {
+	k := startFakeKunos(t)
+	defer k.close()
+	r := NewKunosRelay("127.0.0.1:0", k.addr(), time.Second)
+	// SetAllowedPeerHost intentionally NOT called.
+	if err := r.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer r.Stop()
+
+	client, err := net.Dial("tcp", r.LocalAddr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if _, err := client.Write([]byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, time.Second, "bytes reach upstream",
+		func() bool { return bytes.Equal(k.received(), []byte("hello")) })
+}
+

@@ -26,6 +26,16 @@
 //     ACKs for our own keepalive heartbeats; accServer didn't send those
 //     heartbeats and would not expect their acks on wake.
 //
+// Peer restriction (security N1): KunosRelay accepts only TCP connections
+// whose remote IP resolves from `allowedPeerHost` — typically the netholder
+// container's Docker DNS name (`netholder-<uuid>`). The relay binds to
+// 0.0.0.0:9090 because the netholder and the wake-proxy live in DIFFERENT
+// netns (separate Docker containers on the acc-instances bridge); loopback
+// is not reachable. Without the peer check, any container on the bridge
+// could MITM the lobby session. The check is done at accept time by
+// re-resolving `allowedPeerHost` so a netholder restart that takes a new
+// bridge IP is picked up on the next connection attempt.
+//
 // We intentionally do NOT fabricate a registration from scratch — that path
 // fails because Kunos validates new registrations cryptographically (recon
 // 2026-05-22). Sustaining an existing registration sidesteps that entirely.
@@ -36,6 +46,7 @@ import (
 	"log"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -57,12 +68,18 @@ var staticHeartbeat = []byte{
 // relay's lifetime is bounded by the wake-proxy container itself; Stop()
 // triggers graceful shutdown.
 type KunosRelay struct {
-	listenAddr   string
-	upstreamAddr string
-	keepInterval time.Duration
+	listenAddr      string
+	upstreamAddr    string
+	keepInterval    time.Duration
+	allowedPeerHost string // DNS name of the only allowed source (empty = accept any; tests)
 
-	mu              sync.Mutex
-	paused          bool
+	// `paused` is an atomic.Bool so the per-byte copyUpstreamToClient hot
+	// path can check it without taking any mutex. State transitions go
+	// through Pause/Wake which use CompareAndSwap to avoid duplicate
+	// heartbeat goroutines.
+	paused atomic.Bool
+
+	mu              sync.Mutex // guards currentUpstream only
 	currentUpstream net.Conn
 
 	upWriteMu sync.Mutex // serialises writes to currentUpstream
@@ -80,6 +97,12 @@ func NewKunosRelay(listenAddr, upstreamAddr string, keepInterval time.Duration) 
 		quit:         make(chan struct{}),
 	}
 }
+
+// SetAllowedPeerHost enables the accept-time peer check. Pass the Docker
+// DNS name of the upstream container (typically `netholder-<uuid>` under
+// the lobby-keepalive overlay, or `acc-instance-<uuid>` otherwise). Empty
+// string disables the check (tests + dev).
+func (r *KunosRelay) SetAllowedPeerHost(h string) { r.allowedPeerHost = h }
 
 func (r *KunosRelay) Start() error {
 	ln, err := net.Listen("tcp", r.listenAddr)
@@ -101,12 +124,46 @@ func (r *KunosRelay) acceptLoop() {
 		if err != nil {
 			return // listener closed
 		}
+		if !r.peerAllowed(client.RemoteAddr()) {
+			log.Printf("kunos-relay: rejected connection from %s (not %s)",
+				client.RemoteAddr(), r.allowedPeerHost)
+			_ = client.Close()
+			continue
+		}
 		r.wg.Add(1)
 		go func(c net.Conn) {
 			defer r.wg.Done()
 			r.handle(c)
 		}(client)
 	}
+}
+
+// peerAllowed returns true if the peer address matches the configured
+// upstream DNS host. When allowedPeerHost is unset (tests), allow all.
+// Resolution happens per-accept so the relay survives netholder restarts
+// without state reloading.
+func (r *KunosRelay) peerAllowed(remote net.Addr) bool {
+	if r.allowedPeerHost == "" {
+		return true
+	}
+	tcpAddr, ok := remote.(*net.TCPAddr)
+	if !ok {
+		return false
+	}
+	ips, err := net.LookupIP(r.allowedPeerHost)
+	if err != nil {
+		// DNS failure: fail closed. The legitimate caller is always
+		// resolvable on the bridge; a transient resolver failure should not
+		// be a backdoor to accept anyone.
+		log.Printf("kunos-relay: peer DNS %s: %v", r.allowedPeerHost, err)
+		return false
+	}
+	for _, ip := range ips {
+		if ip.Equal(tcpAddr.IP) {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *KunosRelay) handle(client net.Conn) {
@@ -172,6 +229,9 @@ func (r *KunosRelay) copyClientToUpstream(client net.Conn, up net.Conn) {
 // copyUpstreamToClient pumps Kunos → accServer. During a pause window we
 // drop the bytes (they're acks for our own keepalive heartbeats — accServer
 // did not send those and would not expect their acks on wake).
+//
+// Per-byte hot path: `paused.Load()` is a lock-free atomic read; no mutex
+// is taken anywhere in this loop.
 func (r *KunosRelay) copyUpstreamToClient(up net.Conn, client net.Conn) {
 	buf := make([]byte, 4096)
 	for {
@@ -179,10 +239,7 @@ func (r *KunosRelay) copyUpstreamToClient(up net.Conn, client net.Conn) {
 		if err != nil {
 			return
 		}
-		r.mu.Lock()
-		paused := r.paused
-		r.mu.Unlock()
-		if paused {
+		if r.paused.Load() {
 			continue // drop — see function comment
 		}
 		if _, err := client.Write(buf[:n]); err != nil {
@@ -193,14 +250,13 @@ func (r *KunosRelay) copyUpstreamToClient(up net.Conn, client net.Conn) {
 
 // Pause begins emitting keepalive heartbeats on the active upstream socket.
 // If no client is connected (currentUpstream == nil), Pause is a no-op — the
-// instance hasn't started yet, so there's nothing to sustain.
+// instance hasn't started yet, so there's nothing to sustain. CompareAndSwap
+// guarantees only ONE heartbeat goroutine ever runs per Pause→Wake cycle.
 func (r *KunosRelay) Pause() {
-	r.mu.Lock()
-	if r.paused {
-		r.mu.Unlock()
-		return
+	if !r.paused.CompareAndSwap(false, true) {
+		return // already paused
 	}
-	r.paused = true
+	r.mu.Lock()
 	up := r.currentUpstream
 	r.mu.Unlock()
 	if up == nil {
@@ -211,12 +267,9 @@ func (r *KunosRelay) Pause() {
 }
 
 // Wake stops the heartbeat loop and resumes upstream→client forwarding. The
-// loop observes the !paused flag at its next tick and exits; bounded by
-// keepInterval.
+// loop observes !paused at its next tick and exits; bounded by keepInterval.
 func (r *KunosRelay) Wake() {
-	r.mu.Lock()
-	r.paused = false
-	r.mu.Unlock()
+	r.paused.Store(false)
 }
 
 func (r *KunosRelay) heartbeatLoop(up net.Conn) {
@@ -228,10 +281,7 @@ func (r *KunosRelay) heartbeatLoop(up net.Conn) {
 		case <-r.quit:
 			return
 		case <-t.C:
-			r.mu.Lock()
-			paused := r.paused
-			r.mu.Unlock()
-			if !paused {
+			if !r.paused.Load() {
 				return
 			}
 			r.upWriteMu.Lock()
@@ -266,3 +316,4 @@ func (r *KunosRelay) Stop() {
 	r.mu.Unlock()
 	r.wg.Wait()
 }
+

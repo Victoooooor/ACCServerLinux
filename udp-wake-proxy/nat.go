@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -11,12 +12,32 @@ import (
 // use against a source-port flood.
 const maxFlows = 4096
 
-// flow holds the per-source-port upstream connection and last-activity timestamp.
-// The conn field is a net.Conn (returned by net.Dial) so DNS is re-resolved on
-// each new flow — matching how tcpproxy.go dials per connection.
+// flowKey is the comparable struct used as the map key. Built once per
+// inbound datagram from the source UDP address — avoids allocating the
+// "ip:port" string per packet that `(*net.UDPAddr).String()` would do.
+// IP is normalised to its 16-byte representation (v4-in-v6 mapping) so a
+// single byte-array layout covers both address families.
+type flowKey struct {
+	ip   [16]byte
+	port uint16
+}
+
+func makeFlowKey(addr *net.UDPAddr) flowKey {
+	var k flowKey
+	if ip := addr.IP.To16(); ip != nil {
+		copy(k.ip[:], ip)
+	}
+	k.port = uint16(addr.Port) //nolint:gosec
+	return k
+}
+
+// flow holds the per-source-port upstream connection and last-activity
+// timestamp. `last` is an atomic so the per-datagram hot path can refresh
+// it without taking any mutex (the previous implementation took the global
+// `mu` once per packet).
 type flow struct {
 	conn net.Conn
-	last time.Time
+	last atomic.Int64 // unix nanoseconds
 }
 
 type UDPNAT struct {
@@ -26,9 +47,17 @@ type UDPNAT struct {
 	onInbound   func()        // called per inbound datagram (wake trigger; debounced by caller)
 	idle        time.Duration // evict flows idle longer than this
 	ln          *net.UDPConn
-	mu          sync.Mutex
-	flows       map[string]*flow
-	quit        chan struct{}
+
+	// Flow table layout: `flows` is a lock-free read map. Steady-state
+	// lookups (every datagram from a known src port) hit Load + atomic
+	// store and never block. The `newMu` mutex serialises CREATION of new
+	// flows only — Dial + count-increment + Store under the mutex — so a
+	// burst of first-datagrams from 4096 sources can't race the cap check.
+	flows     sync.Map     // flowKey -> *flow
+	flowCount atomic.Int32 // bounded by maxFlows
+	newMu     sync.Mutex   // covers the slow path: Dial + flows.Store + flowCount.Add
+
+	quit chan struct{}
 }
 
 func NewUDPNAT(listenSpec, upstream string, onInbound func(), idle time.Duration) *UDPNAT {
@@ -44,7 +73,7 @@ func NewUDPNAT(listenSpec, upstream string, onInbound func(), idle time.Duration
 	}
 	return &UDPNAT{listenSpec: listenSpec, upstreamStr: upstream,
 		listenPort: port, onInbound: onInbound,
-		idle: idle, flows: map[string]*flow{}, quit: make(chan struct{})}
+		idle: idle, quit: make(chan struct{})}
 }
 
 // isBrowserPingProbe reports whether `pkt` is the ACC server-browser latency
@@ -68,6 +97,11 @@ func isBrowserPingProbe(pkt []byte, listenPort uint16) bool {
 }
 
 func (n *UDPNAT) LocalAddr() string { return n.ln.LocalAddr().String() }
+
+// FlowCount returns the current number of live UDP flows. Cheap (single
+// atomic load) — exposed for tests that previously inspected the internal
+// map directly under the old mutex layout.
+func (n *UDPNAT) FlowCount() int { return int(n.flowCount.Load()) }
 
 // Start binds the listen socket and launches the read loop and reaper.
 // It does NOT resolve the upstream address — DNS is resolved per-flow in
@@ -96,12 +130,12 @@ func (n *UDPNAT) Start() error {
 func (n *UDPNAT) Close() {
 	close(n.quit)
 	n.ln.Close()
-	n.mu.Lock()
-	for k, f := range n.flows {
-		f.conn.Close()
-		delete(n.flows, k)
-	}
-	n.mu.Unlock()
+	n.flows.Range(func(k, v any) bool {
+		v.(*flow).conn.Close()
+		n.flows.Delete(k)
+		n.flowCount.Add(-1)
+		return true
+	})
 }
 
 func (n *UDPNAT) readLoop() {
@@ -123,35 +157,56 @@ func (n *UDPNAT) readLoop() {
 		if n.onInbound != nil {
 			n.onInbound()
 		}
-		n.forward(client, pkt)
+		// Cache time.Now() once per iteration — readLoop is the only writer of
+		// each flow's `last` field, so a single timestamp per inbound datagram
+		// is fine and saves a syscall on the hot path.
+		n.forward(client, pkt, time.Now().UnixNano())
 	}
 }
 
-func (n *UDPNAT) forward(client *net.UDPAddr, b []byte) {
-	key := client.String()
-	n.mu.Lock()
-	f := n.flows[key]
-	if f == nil {
-		// Drop datagrams when the flow table is full to bound fd/goroutine use.
-		if len(n.flows) >= maxFlows {
-			n.mu.Unlock()
-			return
-		}
-		// Dial by name each time so Docker DNS is re-resolved per new flow.
-		// This mirrors tcpproxy.go's net.Dial("tcp", upstream) per connection
-		// and keeps the proxy working even if the upstream IP changes.
-		conn, err := net.Dial("udp", n.upstreamStr)
-		if err != nil {
-			n.mu.Unlock()
-			return
-		}
-		f = &flow{conn: conn}
-		n.flows[key] = f
-		go n.upstreamLoop(client, conn) // replies → client
+func (n *UDPNAT) forward(client *net.UDPAddr, b []byte, nowNanos int64) {
+	key := makeFlowKey(client)
+
+	// Fast path: known flow. No mutex; both the map read and the timestamp
+	// update are lock-free.
+	if v, ok := n.flows.Load(key); ok {
+		f := v.(*flow)
+		f.last.Store(nowNanos)
+		f.conn.Write(b) //nolint:errcheck
+		return
 	}
-	f.last = time.Now()
-	n.mu.Unlock()
-	f.conn.Write(b) //nolint:errcheck
+
+	// Slow path: new flow. Serialise creation so the cap check is honest and
+	// we don't open two upstream conns for the same key under contention.
+	n.newMu.Lock()
+	if v, ok := n.flows.Load(key); ok {
+		// Won the race after taking the lock — another goroutine created it.
+		n.newMu.Unlock()
+		f := v.(*flow)
+		f.last.Store(nowNanos)
+		f.conn.Write(b) //nolint:errcheck
+		return
+	}
+	if int(n.flowCount.Load()) >= maxFlows {
+		n.newMu.Unlock()
+		return
+	}
+	// Dial by name each time so Docker DNS is re-resolved per new flow.
+	// This mirrors tcpproxy.go's net.Dial("tcp", upstream) per connection
+	// and keeps the proxy working even if the upstream IP changes.
+	conn, err := net.Dial("udp", n.upstreamStr)
+	if err != nil {
+		n.newMu.Unlock()
+		return
+	}
+	f := &flow{conn: conn}
+	f.last.Store(nowNanos)
+	n.flows.Store(key, f)
+	n.flowCount.Add(1)
+	n.newMu.Unlock()
+
+	go n.upstreamLoop(client, conn) // replies → client
+	f.conn.Write(b)                  //nolint:errcheck
 }
 
 func (n *UDPNAT) upstreamLoop(client *net.UDPAddr, conn net.Conn) {
@@ -161,7 +216,7 @@ func (n *UDPNAT) upstreamLoop(client *net.UDPAddr, conn net.Conn) {
 		if err != nil {
 			return
 		}
-		n.ln.WriteToUDP(buf[:m], client)
+		n.ln.WriteToUDP(buf[:m], client) //nolint:errcheck
 	}
 }
 
@@ -176,15 +231,21 @@ func (n *UDPNAT) reaper() {
 		case <-n.quit:
 			return
 		case <-t.C:
-			now := time.Now()
-			n.mu.Lock()
-			for k, f := range n.flows {
-				if now.Sub(f.last) > n.idle {
-					f.conn.Close()
-					delete(n.flows, k)
+			cutoff := time.Now().Add(-n.idle).UnixNano()
+			// Range is safe to call concurrently with Load/Store on sync.Map.
+			// CompareAndDelete only succeeds if the value pointer hasn't been
+			// replaced — protecting against a concurrent re-add for the same
+			// key (which would replace `f` with a different pointer).
+			n.flows.Range(func(k, v any) bool {
+				f := v.(*flow)
+				if f.last.Load() < cutoff {
+					if n.flows.CompareAndDelete(k, v) {
+						f.conn.Close()
+						n.flowCount.Add(-1)
+					}
 				}
-			}
-			n.mu.Unlock()
+				return true
+			})
 		}
 	}
 }

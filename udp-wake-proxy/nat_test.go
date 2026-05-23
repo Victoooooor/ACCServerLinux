@@ -84,9 +84,7 @@ func TestNATBrowserPingEchoedLocallyNotForwarded(t *testing.T) {
 	}
 	// The upstream MUST not have seen this packet, and onInbound MUST not have fired.
 	time.Sleep(50 * time.Millisecond)
-	n.mu.Lock()
-	flows := len(n.flows)
-	n.mu.Unlock()
+	flows := n.FlowCount()
 	if flows != 0 {
 		t.Fatalf("probe must not create a flow; got %d", flows)
 	}
@@ -128,16 +126,12 @@ func TestNATEviction(t *testing.T) {
 	c.Write([]byte("x"))
 	c.Close()
 	time.Sleep(50 * time.Millisecond)
-	n.mu.Lock()
-	have := len(n.flows)
-	n.mu.Unlock()
+	have := n.FlowCount()
 	if have == 0 {
 		t.Fatal("flow should exist before idle")
 	}
 	time.Sleep(300 * time.Millisecond)
-	n.mu.Lock()
-	have = len(n.flows)
-	n.mu.Unlock()
+	have = n.FlowCount()
 	if have != 0 {
 		t.Fatalf("flow not evicted: %d", have)
 	}

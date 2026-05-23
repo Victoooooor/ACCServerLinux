@@ -51,11 +51,22 @@ func main() {
 		upstream := env("KUNOS_UPSTREAM", "131.153.158.178:909")
 		hb := envd("KUNOS_HEARTBEAT_INTERVAL", 30*time.Second)
 		relay := NewKunosRelay(relayListen, upstream, hb)
+		// Security: the relay opens an MITM path into the ACC server's Kunos
+		// session, so we only accept TCP from the one container expected to
+		// reach it — the netholder (when keepalive overlay is on) or the
+		// instance container otherwise. PROXY_UPSTREAM_HOST is the same env
+		// the wake-proxy already uses to dial replies upstream, so reusing it
+		// here keeps the trust set consistent with the data path.
+		// Empty allowedPeerHost = test mode (accept any).
+		if upHost != "" {
+			relay.SetAllowedPeerHost(upHost)
+		}
 		if err := relay.Start(); err != nil {
 			log.Fatalf("kunos-relay: %v", err)
 		}
 		ctl.SetRelay(relay)
-		log.Printf("kunos-relay %s -> %s (heartbeat %s)", relayListen, upstream, hb)
+		log.Printf("kunos-relay %s -> %s (heartbeat %s, allowed peer %q)",
+			relayListen, upstream, hb, upHost)
 	}
 
 	// Optional: controller-driven pause/wake HTTP server. Lets a controller-

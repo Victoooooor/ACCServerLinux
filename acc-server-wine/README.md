@@ -145,6 +145,18 @@ and the entrypoint would bail with code 3.
   so a paused server can keep its lobby listing by replaying ACC's
   static heartbeat. This container keeps `cap_drop ALL` throughout.
 
+- **HEALTHCHECK is suppressed for controller-spawned containers.** The
+  Dockerfile defines a `HEALTHCHECK CMD bash -c "exec 3<>/dev/tcp/
+  127.0.0.1/${ACC_TCP_PORT}"` every 30 s, useful when an operator runs
+  this image standalone (no controller, no wake-proxy). The controller
+  emits `Config.Healthcheck = {"Test": ["NONE"]}` on every
+  `containers/create` for this image, so spawned instances DO NOT run
+  the healthcheck. Reason: Docker 29 on cgroup-v2 hosts implicitly
+  unfreezes the freezer cgroup to launch the healthcheck's
+  `docker exec`, which defeats `docker pause` — paused instances would
+  bounce paused→running every 30 s with no controller audit trail. See
+  `docs/server-roundtrips.md §E.1` finding W1 and commit `b6c6f43`.
+
 ## Files
 
 ```

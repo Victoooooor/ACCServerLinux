@@ -126,7 +126,10 @@ server browser. **Stateless 7-byte echo.**
 client → server  (7 bytes)
   byte 0   : 0x17                         ← probe type
   bytes 1-3: per-client nonce (random)    ← lets client correlate the reply
-  byte 4   : 0x00
+  byte 4   : <flag>   (observed: 0x00 from external internet clients;
+                       0x01 from LAN/own-network ACC clients —
+                       /tmp/accrecon/wake5.pcap 2026-05-23. Both forms
+                       are pings. Treat any u8 here.)
   bytes 5-6: serverUdpPort u16 LE         ← so client confirms the right port
                                              answered (e.g. 9231 → 0f 24)
 
@@ -135,7 +138,10 @@ server → client  (7 bytes — verbatim echo of the same 7 bytes)
 
 That is the entire round trip. **No state, no signatures, no payload mutation
 needed.** Our wake-proxy classifies these in `nat.go`'s `isBrowserPingProbe`
-and answers them locally — see §D.1.
+and answers them locally — see §D.1. Until commit `e354809` the classifier
+required byte 4 == 0x00 and forwarded the LAN-variant (0x01) to upstream as
+gameplay, defeating idle-pause whenever the operator searched the lobby from
+their own client.
 
 Captured at peak from ~10 different worldwide source IPs in a 10-second
 window for the listed `Self host nest docker` server.
@@ -162,9 +168,16 @@ window for the listed `Self host nest docker` server.
    the TCP session to Kunos (see §A.10 — the same `0e 00 3af2…` heartbeat
    shape).
 
-The TCP SYN in step 1 alone is enough to trigger the wake-proxy's
-`OnInbound` (in `tcpproxy.go`). That's what woke the server in the
-2026-05-23 09:00 capture.
+Wake heuristic on the TCP path (updated 2026-05-23, commit `09106ec`):
+a bare TCP SYN is NOT enough to wake the server. The wake-proxy
+holds the accepted client connection and reads up to `wakeMinBytes`
+(default 64) within `wakePreReadDeadline` (default 3 s) before firing
+OnInbound. ACC's join PSH (step 2) is ~400+ bytes and clears the
+threshold within ~1 ms of the TCP handshake completing — real joins
+wake; SYN-only/short-close probes from the ACC lobby hover/select UX,
+scanners, and load-balancer health checks do not. The buffered head is
+replayed to the upstream verbatim after the controller unpauses, so
+the player sees a normal join from their perspective.
 
 ## D. Our infrastructure round trips
 
@@ -360,6 +373,18 @@ WebSocket `wss://accadmin.victooor.com/ws/instance/<id>/logs`. Backend at
 | accServer crash | Container exits | Restart policy (none on instance) → operator action via UI |
 | Multi-IP Kunos (`144.76.81.131:909`) | accServer dials a different IP not covered by our DNAT | Bypasses the relay (test plan §6.1). Heartbeat keepalive won't sustain that secondary session if Kunos uses it. Open follow-up. |
 | acc-iptables-init image missing | Init container can't start | Controller's create() rollback: undo netholder, sidecar, config dir; no orphan state (verified §4.4) |
+
+## E.1 Wake-defeating hazards (live regressions surfaced 2026-05-23)
+
+Three independent paths could quietly defeat `docker pause` even when the
+external traffic looked correctly filtered. All three are fixed; this
+ledger keeps the next operator from re-discovering them.
+
+| ID | Trigger | Mechanism | Fix (commit) |
+|---|---|---|---|
+| W1 | Docker HEALTHCHECK on the game container | Docker 29 + cgroup-v2 implicitly unfreezes the freezer cgroup to run the healthcheck's `docker exec`, every 30 s. Container cycles paused → running every interval; no controller audit (the daemon does it). | Controller spec now emits `Config.Healthcheck = {"Test": ["NONE"]}` for every spawned game container (`b6c6f43`). Image keeps its HEALTHCHECK for standalone use. |
+| W2 | Bare TCP SYN to game port from a non-join source | `tcpproxy.go` called `OnInbound` on every accept. Lobby browser hover/select / scanners / health probes connected, sent nothing, closed — yet woke the server. | `tcpproxy.go` now requires the client to push ≥ `wakeMinBytes` (default 64) within `wakePreReadDeadline` (default 3 s) before firing OnInbound. Buffered head is replayed to the upstream after wake (`09106ec`). |
+| W3 | LAN-client 7-byte browser probe with `byte[4] = 0x01` | Original recon captured byte 4 as `0x00` from external internet clients. LAN/own-client variant uses `0x01`. The strict classifier rejected the variant, forwarded to upstream as gameplay, fired OnInbound, woke the server. | `isBrowserPingProbe` no longer checks byte 4; the remaining anchors (len 7, byte 0 = 0x17, bytes 5-6 = listenPort LE) discriminate from real gameplay (`e354809`). |
 
 ## F. Port reference (host-visible)
 

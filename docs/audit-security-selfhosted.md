@@ -72,6 +72,19 @@ Performance items P1, P2, P3, P4, P6, P7 implemented (commits `ff4cd10`,
 `d9be3d7`, `ced2ae5`). P5 (background audit writer) and P8 (event-bus
 shared_ptr fanout) reviewed and deferred — see commit `d9be3d7`'s body.
 
+### Round 2 — wake-defeating regressions (live, 2026-05-23)
+
+Surfaced during operator live testing of the keepalive deployment. All
+fixed before close; logged here because each was independently capable
+of defeating `docker pause`. Full byte-level detail in
+`server-roundtrips.md §E.1`.
+
+| ID | Trigger | Severity | Status |
+|----|---------|----------|--------|
+| W1 | Docker HEALTHCHECK + cgroup-v2 freezer unfreeze | 🟠 | **FIXED** — controller emits `Config.Healthcheck.Test=["NONE"]` on spawned containers (`b6c6f43`) |
+| W2 | Bare TCP SYN waking from lobby hover / scanners | 🟠 | **FIXED** — `tcpproxy.go` requires ≥64-byte PSH within 3 s before firing OnInbound (`09106ec`) |
+| W3 | LAN-client browser-ping variant (byte 4 = 0x01) | 🟠 | **FIXED** — classifier no longer pins byte 4 (`e354809`) |
+
 ---
 
 ## 🔴 C1 — Game container → Docker socket-proxy → host root

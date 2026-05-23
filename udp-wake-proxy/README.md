@@ -84,13 +84,39 @@ Coverage: see [`../docs/test-plan-lobby-keepalive.md §1.1`](../docs/test-plan-l
 ```
 main.go            wires env → Control + NAT + TCPProxy + KunosRelay + control-http
 nat.go             UDP NAT + per-flow table + browser-ping echo classifier
-tcpproxy.go        TCP forwarder + OnInbound hook
+tcpproxy.go        TCP forwarder + OnInbound hook (wake-discriminated)
 control.go         idle / wake state machine, callback HTTP poster
 control_http.go    token-gated POST /pause + /wake for controller-driven keepalive
 kunos.go           Kunos:909 TCP MITM relay (pass-through + heartbeat-on-pause)
 *_test.go          unit tests (race-clean)
 Dockerfile         multi-stage build → distroless/static
 ```
+
+## Wake-trigger semantics (what causes OnInbound to fire)
+
+The wake-proxy fires the wake callback only on inputs that look like
+real game traffic, NOT every accept / datagram:
+
+- **UDP** (`nat.go`): every non-probe datagram on the listen port fires
+  OnInbound. The "browser-ping probe" classifier filters the 7-byte
+  ACC server-browser latency echo (byte 0 = `0x17`, bytes 5-6 =
+  listenPort LE) and answers it locally. Byte 4 is a flag the original
+  recon assumed was always `0x00`; live LAN captures (2026-05-23) show
+  `0x01` from own-network clients — the classifier accepts any u8
+  there now to avoid waking from operator self-search (see
+  `docs/server-roundtrips.md §E.1` finding W3).
+- **TCP** (`tcpproxy.go`): a bare SYN is NOT enough. The proxy holds
+  the accepted client connection and reads up to `wakeMinBytes`
+  (default 64) within `wakePreReadDeadline` (default 3 s) before
+  firing OnInbound. Real ACC joins send a ~418-byte PSH ≤1 ms after
+  the handshake — they clear the threshold. Lobby browser hover/select
+  probes, scanners, and health-checkers that SYN-then-close do NOT
+  wake. The buffered head is replayed verbatim to the upstream after
+  Dial (see finding W2).
+
+Both discriminators are configurable per-instance for tests
+(`SetWakeThreshold` on TCPProxy, classifier behaviour fixed in code
+for UDP — the anchors are tight enough that no test seam is needed).
 
 See also: [`../acc-iptables-init/`](../acc-iptables-init/) — the
 short-lived NET_ADMIN init container that installs the OUTPUT DNAT rule

@@ -245,6 +245,43 @@ bash scripts/smoke-test.sh
   `relay.Wake()`. UI-initiated pauses now engage the heartbeat
   keepalive identically to the wake-proxy's autonomous idle path. See
   [`server-roundtrips.md §D.6`](server-roundtrips.md).
+* **~~Image HEALTHCHECK defeats pause (W1)~~** (fixed in `b6c6f43`).
+  Docker 29 + cgroup-v2 unfreezes the freezer cgroup to run the
+  acc-server-wine HEALTHCHECK every 30 s, cycling pause/unpause with no
+  controller audit trail. Controller spec now emits `Healthcheck.Test=
+  ["NONE"]` on every spawned game container.
+* **~~Bare TCP SYN wakes from non-join probes (W2)~~** (fixed in
+  `09106ec`). `tcpproxy.go` now requires the client to push at least 64
+  bytes within 3 s before firing OnInbound; the buffered head is
+  replayed to the upstream after wake. Lobby browser hover/select,
+  scanners, and health probes that SYN-then-close no longer wake.
+* **~~LAN browser-ping variant slips classifier (W3)~~** (fixed in
+  `e354809`). The 7-byte UDP probe from LAN/own-network clients carries
+  byte 4 = `0x01` (vs `0x00` from external clients captured during
+  original recon). Classifier no longer checks byte 4 — len-7 + magic
+  `0x17` + port LE at bytes 5-6 is enough to discriminate from any
+  plausible gameplay datagram.
+
+### New test cases (regression gates for the W1/W2/W3 fixes)
+
+* **W1 regression.** Create instance with keepalive on. Pause via UI.
+  Wait ≥ 90 s (3 × HEALTHCHECK interval). Inspect `docker events`:
+  expect ZERO `unpause` events on the game container in that window.
+  Inspect `Config.Healthcheck.Test` of the game container: expect
+  `["NONE"]`.
+* **W2 regression.** Pause the instance. From the host (or any LAN
+  peer) open a TCP connection to `:tcpPort` and immediately close
+  without sending any payload (`nc -z` or `python3 -c 'import socket;
+  s=socket.socket(); s.connect(("HOST", PORT)); s.close()'`). Wait 10 s.
+  Instance must still be paused.
+* **W3 regression.** Pause the instance. Send a synthetic LAN-variant
+  probe from the host:
+  ```sh
+  printf '\x17\xaa\xbb\xcc\x01\x0f\x24' | nc -u -w1 HOST 9231
+  ```
+  (Adjust the last two bytes to `<port LE>` for non-default ports.)
+  Instance must still be paused 10 s later. Repeat with byte 4 in
+  `{0x00, 0x7f, 0xff}` — all must echo locally without waking.
 
 ## 7. Pass criteria (ship gate)
 

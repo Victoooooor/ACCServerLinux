@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 //
 // db::ConnectionPool — bounded reuse pool for sqlite3 connections.
 //

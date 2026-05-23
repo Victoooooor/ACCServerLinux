@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 //
 // Startup glue between ControllerConfig and the various subsystem deps
 // structs. Kept here (not in main.cpp) so it can be unit-tested without

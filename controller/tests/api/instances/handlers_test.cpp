@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 //
 // E2E integration tests for the /api/instances/* HTTP endpoints.
 //

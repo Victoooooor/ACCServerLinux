@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 //
 // Implementation of acc::db::ConnectionPool — see pool.hpp.
 

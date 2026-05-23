@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 //
 // Apply the on-disk migrations against a tmpfile DB and assert:
 //   * applyAll() returns the discovered count on first run

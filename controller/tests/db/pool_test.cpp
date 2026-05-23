@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 //
 // ConnectionPool tests — verify the basic acquire/return cycle, that the
 // pool reuses connections up to its cap, and that the deleter is safe when

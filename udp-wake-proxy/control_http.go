@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 //
 // control_http.go — token-gated HTTP server exposing `POST /pause` and
 // `POST /wake`. Lets the controller drive the wake-proxy's pause/wake state

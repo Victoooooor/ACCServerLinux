@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 //
 // RFC 6238 TOTP (Time-based One-Time Passwords) — wrapper around liboath
 // (https://www.nongnu.org/oath-toolkit/). Used by the auth subsystem to add

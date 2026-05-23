@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 //
 // Tests for KunosRelay. Strategy: a scripted fake "Kunos" TCP server that
 // records every byte it receives, lets us drive responses on demand, and

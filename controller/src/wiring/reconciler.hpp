@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 //
 // Startup reconciliation: walk every `instances` row, ask Docker what the
 // container's real state is, and patch the row if they disagree.

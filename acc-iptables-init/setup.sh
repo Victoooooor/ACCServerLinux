@@ -1,5 +1,5 @@
 #!/bin/sh
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: Apache-2.0
 #
 # Install one iptables OUTPUT DNAT rule that redirects accServer.exe's
 # outbound TCP to Kunos's hardcoded lobby endpoint into the wake-proxy

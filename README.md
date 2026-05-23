@@ -337,4 +337,29 @@ for TLS termination + IP allow-listing. Detailed security analysis in
 
 ## License
 
-See [`LICENSE`](LICENSE).
+ACCServerLinux is licensed under the **Apache License, Version 2.0** —
+see [`LICENSE`](LICENSE) for the full text and [`NOTICE`](NOTICE) for
+attribution + third-party citations.
+
+**TL;DR for forks:**
+
+- You can use, modify, redistribute, run commercially, even close-source
+  derivative works.
+- You must:
+  1. Keep the copyright notice in every source file (SPDX header already
+     does this).
+  2. Ship a copy of [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE) with any
+     redistribution.
+  3. Clearly state what you changed (Apache 2.0 §4(b)).
+  4. Honour the patent grant + termination clauses (§3).
+- You should (request beyond the license):
+  - Retain a visible attribution link to this project in your fork's
+    README and/or top-level docs. The `NOTICE` file already carries the
+    canonical URL; copying that line into your README satisfies the ask.
+
+The reason for Apache 2.0 over MIT: this stack lives near a few real
+risks (closed-source `accServer.exe` parsing public UDP, Docker
+privilege boundary, lobby-MITM relay). The Apache patent-grant and
+NOTICE-propagation clauses make it easier for downstreams to depend on
+the project without legal ambiguity and easier for upstream to receive
+credit when a fork goes commercial.

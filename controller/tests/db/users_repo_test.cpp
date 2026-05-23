@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 //
 // Smoke + correctness tests for users_repo against a freshly-migrated DB.
 //

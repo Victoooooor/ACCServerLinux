@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 //
 // Process-wide runtime configuration for the controller, parsed from
 // environment variables at startup.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 //
 // Per-instance event bus — bounded ring buffer + fanout pub/sub.
 //

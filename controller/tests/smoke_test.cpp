@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 //
 // Smoke tests + controller config tests.
 // Proves the test harness, controller_core lib, and Drogon headers link,

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 //
 // login_attempts table — per-IP attempt log for rate-limiting.
 //

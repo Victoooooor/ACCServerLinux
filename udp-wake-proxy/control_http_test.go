@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 //
 // Tests for control_http.go. We drive Control through real HTTP rather than
 // asserting on the Control internals, so the contract (verb + token gating +

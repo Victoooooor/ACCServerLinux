@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 //
 // SPA fallback: any GET that didn't match an API route or a real static
 // file should serve index.html so react-router can handle the client-side

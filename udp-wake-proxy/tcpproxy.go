@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 //
 // TCPProxy — accept a client TCP connection, optionally wake the upstream
 // via OnInbound, then bridge bytes in both directions.

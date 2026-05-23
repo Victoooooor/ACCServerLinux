@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 //
 // Tests for BusRegistry. Verifies the get/create + remove semantics and
 // that subscribers holding a reference to a removed bus still see the

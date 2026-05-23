@@ -1,0 +1,44 @@
+ACCServerLinux
+Copyright 2026 Victor Zhang (victorzh716@gmail.com)
+
+This product includes software developed as part of the ACCServerLinux
+project — a self-hosted Assetto Corsa Competizione dedicated-server
+stack for Linux, with a C++ Drogon controller, a React SPA, an
+acc-server-wine per-instance image, and a Go wake-proxy sidecar.
+
+Upstream source:
+  https://github.com/victorzh716/ACCServerLinux        (mirror, if published)
+  gitea@ssh.victooor.com:victor/ACCServerLinux.git     (canonical)
+
+Any redistribution of this software — modified or not — must include a
+copy of this NOTICE file and the Apache License 2.0 (see ./LICENSE) as
+required by sections 4(b) and 4(d) of the license.
+
+Forks SHOULD also retain a visible attribution link back to the upstream
+project (canonical URL above) in their README and/or top-level docs.
+This is the "ideally have other forks reference this project" intent of
+the project author; it's a request beyond the bare Apache 2.0
+requirement, not an additional restriction on the license.
+
+External code we reused (with their respective licenses preserved
+unchanged):
+
+  - accweb (github.com/assetto-corsa-web/accweb) — Go ACC server
+    manager; we ported the log-parser regex set, the encoding helpers,
+    and the ACC config struct shapes. Original is MIT-licensed.
+
+  - Tecnativa docker-socket-proxy — Apache 2.0; used as an
+    unmodified container image at the network boundary.
+
+  - lazytainer (github.com/vmorganp/lazytainer) — the original
+    wake-on-packet pattern. We did NOT keep any of its source — the
+    udp-wake-proxy was rewritten from scratch in Go (see
+    docs/design-instance-bridge-wake-proxy.md). Listed here for
+    intellectual-attribution completeness.
+
+  - Drogon (github.com/drogonframework/drogon) — MIT; vendored at
+    configure time, not redistributed in source form.
+
+  - shadcn/ui — MIT; copy-paste components live in web/src/components/ui/.
+
+See the per-component READMEs for additional citation detail.

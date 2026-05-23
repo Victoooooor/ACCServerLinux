@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 //
 // Tests for InstanceEventBus. Pure-Drogon-free — operates on the
 // LogEvent variant directly. We use ChatEvent as the "payload" type

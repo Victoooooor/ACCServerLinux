@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 //
 // JSON (de)serialization for the ACC config structs declared in config.hpp.
 //

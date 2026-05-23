@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 //
 // instances_repo: focus on the port allocator. CRUD round-trips are
 // exercised incidentally to seed the table for the allocator tests.

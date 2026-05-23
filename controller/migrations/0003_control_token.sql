@@ -1,4 +1,4 @@
--- SPDX-License-Identifier: MIT
+-- SPDX-License-Identifier: Apache-2.0
 --
 -- 0003 — Per-instance CONTROL token (controller → sidecar direction).
 --

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 //
 // Unit tests for acc::log::Parser. Each event variant gets at least one
 // representative line. Lines were synthesised from the regex patterns in

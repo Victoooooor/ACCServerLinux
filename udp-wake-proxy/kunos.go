@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 //
 // kunos.go — TCP relay that keeps an ACC server's lobby session alive while
 // the underlying accServer process is paused.

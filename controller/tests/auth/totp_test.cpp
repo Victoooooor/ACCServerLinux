@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 //
 // Tests for auth::totp::* — the RFC 6238 wrapper over liboath.
 //

@@ -641,24 +641,15 @@ function SettingsTab({ form }: { form: FormType }) {
 }
 
 function ConfigurationTab({ form }: { form: FormType }) {
+  // Ports are NOT exposed as form inputs: the controller's allocator
+  // picks a unique (udp, tcp) pair at create time, and the backend
+  // overwrites `config.configuration.udpPort`/`tcpPort` on every
+  // create + every config update (see InstanceService::create and
+  // ::updateConfig in controller/src/api/instances/service.cpp).
+  // The actual assigned ports are visible read-only on the instance
+  // detail page and the dashboard.
   return (
     <div className="grid gap-4 pt-4 md:grid-cols-2">
-      <NumberField
-        form={form}
-        name="config.configuration.udpPort"
-        label="UDP port"
-        min={1024}
-        max={65535}
-        hint="Game traffic. Controller picks a unique pair; you can override."
-      />
-      <NumberField
-        form={form}
-        name="config.configuration.tcpPort"
-        label="TCP port"
-        min={1024}
-        max={65535}
-        hint="Lobby + handshake."
-      />
       <NumberField
         form={form}
         name="config.configuration.maxConnections"

@@ -202,6 +202,47 @@ services:
     security_opt:
       - no-new-privileges:true
 
+  # ---------------------------------------------------------------------------
+  # Build-only images (per-instance, spawned by the controller at runtime)
+  # ---------------------------------------------------------------------------
+  # These three services exist purely so the operator can build the
+  # per-instance images in one shot via:
+  #
+  #     docker compose --profile images build
+  #
+  # They are NOT started by `docker compose up`. The `images` profile gates
+  # them out of every normal compose subcommand; the controller spawns
+  # actual instance containers from these images via the Docker API at
+  # runtime (per docs/architecture.md). `command: ["true"]` is a no-op so
+  # an accidental `up --profile images` exits immediately instead of
+  # hanging on entrypoint.
+  acc-server-wine-image:
+    profiles: ["images"]
+    image: acc-server-wine:latest
+    build:
+      context: ../acc-server-wine
+      network: host
+    command: ["true"]
+    restart: "no"
+
+  acc-wake-proxy-image:
+    profiles: ["images"]
+    image: acc-wake-proxy:latest
+    build:
+      context: ../udp-wake-proxy
+      network: host
+    command: ["true"]
+    restart: "no"
+
+  acc-iptables-init-image:
+    profiles: ["images"]
+    image: acc-iptables-init:latest
+    build:
+      context: ../acc-iptables-init
+      network: host
+    command: ["true"]
+    restart: "no"
+
 # =============================================================================
 # Volumes
 # =============================================================================

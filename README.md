@@ -73,23 +73,28 @@ steamcmd \
   +quit
 ```
 
-### 3. Build the wake-proxy sidecar image
+### 3. Build the per-instance images
+
+One command builds all three (game container, wake-proxy sidecar,
+iptables-init helper) via the compose `images` profile:
 
 ```bash
-cd udp-wake-proxy
-docker build -t acc-wake-proxy:dev . && docker tag acc-wake-proxy:dev acc-wake-proxy:latest
-cd ..
+cd docker
+docker compose --profile images build
 ```
 
-Optional — only if you want the **Kunos lobby-keepalive** feature (a
-paused server stays listed in the in-game browser by replaying ACC's
-static lobby heartbeat from the sidecar):
+Produces `acc-server-wine:latest`, `acc-wake-proxy:latest`, and
+`acc-iptables-init:latest`. The `images` profile is gated out of every
+non-build compose subcommand, so step 4's `docker compose up -d` only
+brings up the long-lived infrastructure (controller + socket-proxy).
+
+If you don't want the **Kunos lobby-keepalive** feature (paused server
+stays listed in the in-game browser via the relay's static heartbeat),
+skip the iptables-init image — and leave `CONTROLLER_LOBBY_KEEPALIVE_ENABLED`
+unset / `false` in `docker/.env`:
 
 ```bash
-cd acc-iptables-init
-docker build -t acc-iptables-init:latest .
-cd ..
-# Then set CONTROLLER_LOBBY_KEEPALIVE_ENABLED=true in docker/.env.
+docker compose --profile images build acc-server-wine-image acc-wake-proxy-image
 ```
 
 ### 4. Configure and bring up the stack
@@ -297,11 +302,9 @@ greenfield design decisions:
 Install the v2 plugin: `sudo pacman -S docker-compose` (Arch) or
 `sudo apt install docker-compose-plugin` (Debian/Ubuntu).
 
-**Smoke test fails at `create-instance` with `No such image: acc-server-wine:latest`**
-Build the image: `cd acc-server-wine && docker build -t acc-server-wine:dev . && docker tag acc-server-wine:dev acc-server-wine:latest`.
-
-**Smoke test fails at `create-instance` with `No such image: acc-wake-proxy:latest`**
-Build the wake-proxy image: `cd udp-wake-proxy && docker build -t acc-wake-proxy:dev . && docker tag acc-wake-proxy:dev acc-wake-proxy:latest`.
+**Smoke test fails at `create-instance` with `No such image: acc-server-wine:latest`** or `acc-wake-proxy:latest`
+Build the per-instance images via the compose profile:
+`cd docker && docker compose --profile images build`.
 
 **`Permission denied` creating `/srv/acc/cfg/<uuid>`**
 The cfg host dir must be writable by uid 1000:

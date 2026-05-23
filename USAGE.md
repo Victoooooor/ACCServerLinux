@@ -50,21 +50,25 @@ to wipe + redownload. Steam Guard prompts in-terminal.
 
 ## 2. Build the per-instance images
 
+One command builds all three (game container, wake-proxy sidecar,
+iptables-init helper) via the compose `images` profile:
+
 ```bash
-cd acc-server-wine
-docker build -t acc-server-wine:dev . && docker tag acc-server-wine:dev acc-server-wine:latest
-cd ../udp-wake-proxy
-docker build -t acc-wake-proxy:dev . && docker tag acc-wake-proxy:dev acc-wake-proxy:latest
-cd ..
+cd docker
+docker compose --profile images build
 ```
 
-Optional (only if you want the Kunos lobby-keepalive feature — keeps
-paused servers listed in the in-game browser):
+This produces `acc-server-wine:latest`, `acc-wake-proxy:latest`, and
+`acc-iptables-init:latest` — the three image tags the controller looks
+for when spawning instances. The `images` profile is gated out of every
+other compose subcommand, so `docker compose up -d` still only manages
+the always-on infrastructure (controller + socket-proxy).
+
+If you only need the core (no lobby-keepalive feature), skip
+`acc-iptables-init`:
 
 ```bash
-cd acc-iptables-init
-docker build -t acc-iptables-init:latest .
-cd ..
+docker compose --profile images build acc-server-wine-image acc-wake-proxy-image
 ```
 
 **Supply-chain hardening (recommended for public deploys):** the

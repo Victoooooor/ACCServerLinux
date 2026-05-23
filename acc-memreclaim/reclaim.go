@@ -31,11 +31,20 @@
 //   * Exits 0 on success (full reclaim OR EAGAIN-after-partial).
 //   * Exits 1 on env parse failure, 2 on open failure, 3 on
 //     non-EAGAIN write failure.
+//
+// Why raw `syscall.Write` and not `os.File.WriteString`:
+//   Go's `*os.File` wraps writes through the runtime poller. On EAGAIN
+//   from a regular file (which is what cgroup sysfs files report as),
+//   the poller calls `waitWrite()` and blocks waiting for EPOLLOUT —
+//   which kernfs files NEVER signal. The goroutine parks forever,
+//   the kernel reclaim has already happened, but the binary cannot
+//   exit. Bypassing the poller via raw syscall.Write makes EAGAIN
+//   bubble up immediately, which is what we want here: "you asked for
+//   more than is reclaimable, kernel did what it could, return".
 
 package main
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -53,18 +62,21 @@ func main() {
 		os.Exit(1)
 	}
 
-	f, err := os.OpenFile("/r", os.O_WRONLY, 0)
+	// O_WRONLY without O_NONBLOCK — the cgroup write handler is
+	// synchronous; we want it to complete the reclaim cycle and either
+	// return success (nbytes) or EAGAIN (partial reclaim exhausted).
+	fd, err := syscall.Open("/r", syscall.O_WRONLY, 0)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "open /r:", err)
 		os.Exit(2)
 	}
-	defer f.Close()
+	defer syscall.Close(fd)
 
-	if _, err := f.WriteString(raw); err != nil {
+	if _, err := syscall.Write(fd, []byte(raw)); err != nil {
 		// EAGAIN means the kernel reclaimed less than requested —
 		// expected on the "reclaim everything" path once the cgroup
 		// hits its floor. Treat as success.
-		if errors.Is(err, syscall.EAGAIN) {
+		if err == syscall.EAGAIN {
 			return
 		}
 		fmt.Fprintln(os.Stderr, "write /r:", err)

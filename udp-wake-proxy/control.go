@@ -93,6 +93,33 @@ func (c *Control) OnInbound() {
 	}
 }
 
+// ForcePause / ForceWake — explicit transitions driven by the controller's
+// HTTP notifications (see control_http.go). Unlike OnInbound / loop, these
+// do NOT post callbacks to the controller (the controller IS the caller);
+// they only flip our internal flag and drive the relay in lockstep. Both
+// are idempotent.
+func (c *Control) ForcePause() {
+	c.mu.Lock()
+	c.paused = true
+	relay := c.relay
+	c.mu.Unlock()
+	if relay != nil {
+		relay.Pause()
+	}
+}
+
+func (c *Control) ForceWake() {
+	now := time.Now()
+	c.mu.Lock()
+	c.paused = false
+	c.lastInbound = now // reset idle countdown so loop() doesn't immediately re-pause
+	relay := c.relay
+	c.mu.Unlock()
+	if relay != nil {
+		relay.Wake()
+	}
+}
+
 func (c *Control) Start() { go c.loop() }
 func (c *Control) Stop()  { close(c.quit) }
 

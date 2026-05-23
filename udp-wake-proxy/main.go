@@ -58,6 +58,21 @@ func main() {
 		log.Printf("kunos-relay %s -> %s (heartbeat %s)", relayListen, upstream, hb)
 	}
 
+	// Optional: controller-driven pause/wake HTTP server. Lets a controller-
+	// initiated /pause (UI button) engage the relay's keepalive heartbeat too —
+	// not just the wake-proxy's own autonomous idle decision. Token-gated.
+	ctrlListen := env("WAKE_PROXY_CONTROL_LISTEN", "") // e.g. "0.0.0.0:9091"
+	if ctrlListen != "" {
+		if token == "" {
+			log.Fatalf("control-http: WAKE_PROXY_CONTROL_LISTEN set but LAZYTAINER_CALLBACK_TOKEN empty — refusing to start an unauthenticated control endpoint")
+		}
+		s := newControlHTTP(ctrlListen, token, ctl)
+		if err := s.Start(); err != nil {
+			log.Fatalf("control-http: %v", err)
+		}
+		log.Printf("control-http listening on %s", ctrlListen)
+	}
+
 	if udpL != "" {
 		n := NewUDPNAT("0.0.0.0:"+udpL, upHost+":"+udpU, ctl.OnInbound, flowIdle)
 		if err := n.Start(); err != nil {

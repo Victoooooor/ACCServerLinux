@@ -823,6 +823,42 @@ drogon::Task<void> InstanceService::start(std::string_view id)
     co_return;
 }
 
+namespace {
+// notifyWakeProxyControl drives the sidecar's /pause or /wake HTTP endpoint
+// so the wake-proxy's relay engages the keepalive heartbeat (or releases it)
+// in lockstep with controller-initiated transitions. Without this, a UI
+// pause freezes the game container while the wake-proxy stays in pass-
+// through mode — upstream goes silent and Kunos drops the listing.
+//
+// Fire-and-tolerant: HTTP errors are logged + swallowed because (a) the DB
+// transition has already succeeded, and (b) the wake-proxy's own idle
+// detection eventually self-heals. Token-gated server-side (see
+// udp-wake-proxy/control_http.go); we forward the per-instance internal
+// token in X-Lazytainer-Token, the same value the sidecar already trusts
+// for the opposite direction.
+drogon::Task<void> notifyWakeProxyControl(std::string instanceId,
+                                          std::string token,
+                                          std::string verb)
+{
+    try {
+        auto client = drogon::HttpClient::newHttpClient(
+            "http://wake-proxy-" + instanceId + ":9091");
+        auto req = drogon::HttpRequest::newHttpRequest();
+        req->setMethod(drogon::Post);
+        req->setPath("/" + verb);
+        req->addHeader("X-Lazytainer-Token", token);
+        auto resp = co_await client->sendRequestCoro(std::move(req), 4.0);
+        if (resp && resp->getStatusCode() >= drogon::k400BadRequest) {
+            LOG_WARN << "notifyWakeProxyControl " << verb
+                     << ": HTTP " << resp->getStatusCode();
+        }
+    } catch (const std::exception& ex) {
+        LOG_WARN << "notifyWakeProxyControl " << verb << ": " << ex.what();
+    }
+    co_return;
+}
+}  // namespace
+
 drogon::Task<void> InstanceService::pause(std::string_view id)
 {
     auto conn = deps_.connectionFactory();
@@ -846,6 +882,15 @@ drogon::Task<void> InstanceService::pause(std::string_view id)
     row->status    = std::string{kStatusPaused};
     row->updatedAt = deps_.now();
     acc::db::updateInstance(*conn, *row);
+
+    // Tell the wake-proxy to start the lobby-session heartbeat. Only fires
+    // under keepalive — non-keepalive sidecars have no control HTTP server
+    // and we'd just be timing out.
+    if (deps_.lobbyKeepaliveEnabled && row->internalToken.has_value()) {
+        co_await notifyWakeProxyControl(std::string{id},
+                                         *row->internalToken,
+                                         "pause");
+    }
     co_return;
 }
 
@@ -869,6 +914,14 @@ drogon::Task<void> InstanceService::wake(std::string_view id)
     row->status    = std::string{kStatusRunning};
     row->updatedAt = deps_.now();
     acc::db::updateInstance(*conn, *row);
+
+    // Symmetric to pause(): release the keepalive heartbeat so accServer's
+    // existing TCP to Kunos resumes pass-through forwarding.
+    if (deps_.lobbyKeepaliveEnabled && row->internalToken.has_value()) {
+        co_await notifyWakeProxyControl(std::string{id},
+                                         *row->internalToken,
+                                         "wake");
+    }
     co_return;
 }
 

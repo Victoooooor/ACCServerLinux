@@ -100,6 +100,11 @@ acc::docker::ContainerCreateSpec SidecarManager::buildSpec(
         // accServer's outbound to Kunos:909 here. Port 9090 is bridge-only —
         // never published on the host. See udp-wake-proxy/kunos.go.
         std::string{"KUNOS_RELAY_LISTEN=0.0.0.0:9090"},
+        // WAKE_PROXY_CONTROL_LISTEN enables a token-gated HTTP server on the
+        // sidecar that lets the controller drive `Force(Pause|Wake)` for
+        // operator-initiated transitions (UI pause button). Bridge-internal
+        // only — the controller reaches it via Docker DNS on acc-instances.
+        std::string{"WAKE_PROXY_CONTROL_LISTEN=0.0.0.0:9091"},
     };
     if (!cfg.wakeCallbackUrl.empty()) {
         spec.env.emplace_back(

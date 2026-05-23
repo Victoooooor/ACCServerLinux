@@ -509,8 +509,16 @@ TEST_F(InstanceServiceTest, CreateRollsBackOnDockerCreateFailure)
         drogon::sync_wait(service_->create(makeRequest("doomed"), ownerId_));
     }, acc::docker::DockerError);
 
-    // Sidecar was NOT created (we throw before reaching spawn).
-    EXPECT_EQ(fake_sidecar_->calls.size(), 0u);
+    // Post-Phase-B order: sidecar spawn happens BEFORE the game container is
+    // created (so iptables-init can resolve wake-proxy DNS). When the docker
+    // create then fails, rollback must have already destroyed the sidecar.
+    bool sawSpawn = false, sawDestroy = false;
+    for (const auto& c : fake_sidecar_->calls) {
+        if (c.verb == "spawn")   sawSpawn   = true;
+        if (c.verb == "destroy") sawDestroy = true;
+    }
+    EXPECT_TRUE(sawSpawn)   << "sidecar must spawn before the game container";
+    EXPECT_TRUE(sawDestroy) << "rollback must destroy the sidecar on failure";
 
     // DB row was NOT inserted.
     EXPECT_FALSE(acc::db::findInstanceByName(*conn_, "doomed").has_value());
@@ -547,17 +555,28 @@ TEST_F(InstanceServiceTest, CreateRollsBackOnSidecarSpawnFailure)
                                             ownerId_));
     }, std::exception);
 
-    // The container was created — and must have been removed by rollback.
-    bool sawRemove = false;
+    // Post-Phase-B order: sidecar is spawned BEFORE the game container.
+    // When the sidecar spawn fails, no game container was ever created, so
+    // there is nothing to remove. (The non-keepalive path also doesn't
+    // create a netholder, so the only rollback action is removing the
+    // on-disk config dir — verified below.)
     for (const auto& c : fake_docker_->calls) {
-        if (c.verb == "remove") sawRemove = true;
+        EXPECT_NE(c.verb, "create")
+            << "no game container should be created when sidecar spawn fails";
+        EXPECT_NE(c.verb, "remove")
+            << "nothing to remove if game container was never created";
     }
-    EXPECT_TRUE(sawRemove)
-        << "rollback must remove the container after sidecar failure";
 
     // DB row absent.
     EXPECT_FALSE(acc::db::findInstanceByName(*conn_,
                                               "sidecar-doom").has_value());
+
+    // Config dir was cleaned up.
+    int leftover = 0;
+    for (const auto& e : fs::directory_iterator(configRoot_)) {
+        (void)e; ++leftover;
+    }
+    EXPECT_EQ(leftover, 0);
 }
 
 // =========================================================================
@@ -1353,6 +1372,74 @@ TEST(InstanceServiceFreeHelpers, BuildIptablesInitSpec_EnvDrivesSetupSh)
     EXPECT_TRUE(has("KUNOS_IP=131.153.158.178"));
     EXPECT_TRUE(has("KUNOS_PORT=909"));
     EXPECT_TRUE(has("WAKE_PROXY_PORT=9090"));
+}
+
+TEST_F(InstanceServiceTest, CreateWithLobbyKeepaliveSpawnsNetholderAndInitInCorrectOrder)
+{
+    deps_.lobbyKeepaliveEnabled = true;
+    service_ = std::make_unique<InstanceService>(deps_);
+
+    auto detail = drogon::sync_wait(
+        service_->create(makeRequest("with-keepalive"), ownerId_));
+
+    // Trace the docker call sequence. With keepalive on:
+    //   netholder create, netholder start,
+    //   iptables-init create, iptables-init start, ...inspect (polled)...,
+    //   game container create.
+    // Sidecar spawn happens between netholder-start and init-create; it's on
+    // the sidecar fake, not the docker fake.
+    std::vector<std::string> dockerVerbs;
+    for (const auto& c : fake_docker_->calls) dockerVerbs.push_back(c.verb);
+
+    // First two docker calls must be netholder create + start.
+    ASSERT_GE(dockerVerbs.size(), 2u);
+    EXPECT_EQ(dockerVerbs[0], "create");
+    EXPECT_EQ(dockerVerbs[1], "start");
+
+    // Sidecar spawned exactly once, with upstreamHost pointing at the
+    // netholder (the game container has no DNS entry of its own under
+    // container:netholder-<id> netns sharing).
+    ASSERT_TRUE(fake_sidecar_->lastSpawnCfg.has_value());
+    EXPECT_EQ(fake_sidecar_->lastSpawnCfg->upstreamHost,
+              std::string{"netholder-"} + detail.summary.id);
+
+    // The game container's spec.networkMode flipped to container:netholder-<id>.
+    ASSERT_TRUE(fake_docker_->lastCreateSpec.has_value());
+    const auto& gameSpec = *fake_docker_->lastCreateSpec;
+    ASSERT_TRUE(gameSpec.networkMode.has_value());
+    EXPECT_EQ(*gameSpec.networkMode,
+              std::string{"container:netholder-"} + detail.summary.id);
+    EXPECT_EQ(gameSpec.capDrop, std::vector<std::string>{"ALL"})
+        << "game container must still drop ALL caps — netholder owns the netns";
+    EXPECT_TRUE(gameSpec.capAdd.empty())
+        << "no caps added to the game container under keepalive";
+}
+
+TEST_F(InstanceServiceTest, CreateWithLobbyKeepaliveDisabled_SkipsNetholderEntirely)
+{
+    // Default: lobbyKeepaliveEnabled = false. No netholder, no init container,
+    // no upstreamHost override. networkMode = the configured instanceNetwork.
+    auto detail = drogon::sync_wait(
+        service_->create(makeRequest("classic"), ownerId_));
+
+    // Only ONE docker container is created: the game container itself.
+    int created = 0;
+    for (const auto& c : fake_docker_->calls) if (c.verb == "create") ++created;
+    EXPECT_EQ(created, 1)
+        << "without keepalive the controller must NOT spawn a netholder or init";
+
+    // Sidecar still spawned (it's always needed for UDP NAT + idle detection)
+    // — but no upstreamHost override.
+    ASSERT_TRUE(fake_sidecar_->lastSpawnCfg.has_value());
+    EXPECT_TRUE(fake_sidecar_->lastSpawnCfg->upstreamHost.empty())
+        << "sidecar falls back to acc-instance-<id> when keepalive is off";
+
+    // Game container is on the plain bridge, not in a netholder netns.
+    ASSERT_TRUE(fake_docker_->lastCreateSpec.has_value());
+    ASSERT_TRUE(fake_docker_->lastCreateSpec->networkMode.has_value());
+    EXPECT_EQ(*fake_docker_->lastCreateSpec->networkMode, "acc-instances");
+
+    EXPECT_EQ(detail.summary.status, "created");
 }
 
 TEST(InstanceServiceFreeHelpers, BuildIptablesInitSpec_AutoRemoveAfterExit)

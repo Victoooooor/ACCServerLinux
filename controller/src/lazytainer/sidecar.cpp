@@ -84,8 +84,11 @@ acc::docker::ContainerCreateSpec SidecarManager::buildSpec(
     // The proxy needs NO Docker access — pause/wake is delegated to the
     // controller via the token-gated HTTP callbacks above. DOCKER_HOST is
     // therefore intentionally absent.
+    const std::string upstreamHost = cfg.upstreamHost.empty()
+        ? std::string{"acc-instance-"} + cfg.instanceId
+        : cfg.upstreamHost;
     spec.env = {
-        std::string{"PROXY_UPSTREAM_HOST=acc-instance-"} + cfg.instanceId,
+        std::string{"PROXY_UPSTREAM_HOST="} + upstreamHost,
         std::string{"PROXY_LISTEN_UDP="}    + portAsString(cfg.udpPort),
         std::string{"PROXY_LISTEN_TCP="}    + portAsString(cfg.tcpPort),
         std::string{"PROXY_UPSTREAM_UDP="}  + portAsString(cfg.udpPort),

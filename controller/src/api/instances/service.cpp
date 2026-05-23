@@ -14,6 +14,7 @@
 #include "lazytainer/config.hpp"
 #include "lazytainer/sidecar.hpp"
 
+#include <drogon/HttpAppFramework.h>   // drogon::app() — sleepCoro target loop
 #include <drogon/utils/coroutine.h>
 #include <openssl/rand.h>
 #include <trantor/utils/Logger.h>
@@ -549,8 +550,9 @@ drogon::Task<InstanceDetail> InstanceService::create(
     // achieved on success; the final "tail" rollback is executed *outside*
     // any catch block by branching on these flags.
     bool wroteConfig = false;
-    std::string containerId;
+    std::string netholderId;     // populated only when lobbyKeepaliveEnabled
     std::string sidecarId;
+    std::string containerId;
     std::exception_ptr failure;
 
     // ---- 1. Write config to disk ----
@@ -561,40 +563,46 @@ drogon::Task<InstanceDetail> InstanceService::create(
         failure = std::current_exception();
     }
 
-    // ---- 2. Create Docker container (NOT started) ----
-    if (!failure) {
+    // ---- 2. Spawn netholder (keepalive only) ----
+    // The Kubernetes-style pause container that owns the shared netns the
+    // iptables-init and the game container both join. Must come FIRST so the
+    // init container has a netns to attach to and so the netns is up when the
+    // wake-proxy joins the same bridge.
+    if (!failure && deps_.lobbyKeepaliveEnabled) {
         try {
-            const auto spec = buildAccContainerSpec(
-                id, deps_.accImage, udpPort, tcpPort, cfgDir,
-                deps_.accBinaryHostPath,
-                deps_.instanceMemoryBytes,
-                deps_.instanceNanoCpus,
-                deps_.instancePidsLimit,
-                deps_.containerLogMaxSize,
-                deps_.containerLogMaxFiles,
-                deps_.instanceReadonlyRootfs,
-                deps_.instanceNetwork);
+            const auto spec = buildNetholderSpec(
+                id, deps_.netholderImage, deps_.instanceNetwork);
             auto inspect = co_await deps_.docker->createContainer(spec);
-            containerId = inspect.id;
-            if (containerId.empty()) {
-                throw std::runtime_error(
-                    "docker createContainer returned empty id");
+            netholderId = inspect.id;
+            if (netholderId.empty()) {
+                throw std::runtime_error("docker createContainer returned empty netholder id");
             }
+            co_await deps_.docker->startContainer(netholderId);
         } catch (...) {
             failure = std::current_exception();
         }
     }
 
     // ---- 3. Spawn sidecar ----
+    // Reordered relative to the pre-keepalive flow: the sidecar must be DNS-
+    // registered on the bridge BEFORE the init container runs, since the init
+    // resolves "wake-proxy-<id>" to find the DNAT target. targetContainerId
+    // is vestigial (never read), so spawning the sidecar before the game
+    // container is created costs nothing.
     if (!failure) {
         try {
             acc::lazytainer::SidecarConfig scfg;
             scfg.instanceId        = id;
             scfg.udpPort           = udpPort;
             scfg.tcpPort           = tcpPort;
-            scfg.targetContainerId = containerId;
             scfg.netInterface      = deps_.hostNetInterface;  // dead under wake-proxy (see config.hpp)
             scfg.network           = deps_.instanceNetwork;
+            // With keepalive on the game container shares the netholder's
+            // netns and has no DNS entry of its own — point the sidecar's
+            // upstream at the netholder, which DOES have a DNS entry.
+            if (deps_.lobbyKeepaliveEnabled) {
+                scfg.upstreamHost = std::string{"netholder-"} + id;
+            }
             if (!deps_.controllerInternalUrl.empty()) {
                 // Loopback callback path — sidecar POSTs us instead of
                 // touching Docker directly. Keeps the DB authoritative.
@@ -622,7 +630,89 @@ drogon::Task<InstanceDetail> InstanceService::create(
         }
     }
 
-    // ---- 4. Insert DB row ----
+    // ---- 4. Run iptables-init (keepalive only) ----
+    // Joins the netholder's netns with CAP_NET_ADMIN, installs the OUTPUT
+    // DNAT rule that redirects accServer's outbound TCP to Kunos:909 into
+    // the wake-proxy's KUNOS_RELAY_LISTEN, then exits. Polls inspect since
+    // we don't have a dedicated `wait` primitive on IDockerClient; the
+    // init exits within ms in the happy path, so 20s is generously safe.
+    if (!failure && deps_.lobbyKeepaliveEnabled) {
+        try {
+            const auto initSpec = buildIptablesInitSpec(
+                id, deps_.iptablesInitImage,
+                std::string{"wake-proxy-"} + id);
+            auto initInspect = co_await deps_.docker->createContainer(initSpec);
+            const std::string initId = initInspect.id;
+            if (initId.empty()) {
+                throw std::runtime_error("iptables-init createContainer returned empty id");
+            }
+            co_await deps_.docker->startContainer(initId);
+
+            const auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::seconds{20};
+            bool exited = false;
+            int  exitCode = 0;
+            while (std::chrono::steady_clock::now() < deadline) {
+                try {
+                    auto ins = co_await deps_.docker->inspectContainer(initId);
+                    if (!ins.state.running) {
+                        exitCode = ins.state.exitCode;
+                        exited = true;
+                        break;
+                    }
+                } catch (const acc::docker::DockerNotFound&) {
+                    // autoRemove fired after a clean exit — we lose the exit
+                    // code but the only thing setup.sh does after the iptables
+                    // call is exit 0, so we treat this as success.
+                    exited = true;
+                    break;
+                }
+                co_await drogon::sleepCoro(drogon::app().getLoop(), 0.2);
+            }
+            if (!exited) {
+                throw std::runtime_error("iptables-init did not exit within 20s");
+            }
+            if (exitCode != 0) {
+                throw std::runtime_error(
+                    "iptables-init exited with code "
+                    + std::to_string(exitCode));
+            }
+        } catch (...) {
+            failure = std::current_exception();
+        }
+    }
+
+    // ---- 5. Create Docker game container (NOT started) ----
+    // When keepalive is enabled, NetworkMode flips to container:netholder-<id>
+    // so the game container inherits the netholder's netns (and its iptables
+    // rule) without holding NET_ADMIN itself.
+    if (!failure) {
+        try {
+            const std::string networkMode = deps_.lobbyKeepaliveEnabled
+                ? (std::string{"container:netholder-"} + id)
+                : deps_.instanceNetwork;
+            const auto spec = buildAccContainerSpec(
+                id, deps_.accImage, udpPort, tcpPort, cfgDir,
+                deps_.accBinaryHostPath,
+                deps_.instanceMemoryBytes,
+                deps_.instanceNanoCpus,
+                deps_.instancePidsLimit,
+                deps_.containerLogMaxSize,
+                deps_.containerLogMaxFiles,
+                deps_.instanceReadonlyRootfs,
+                networkMode);
+            auto inspect = co_await deps_.docker->createContainer(spec);
+            containerId = inspect.id;
+            if (containerId.empty()) {
+                throw std::runtime_error(
+                    "docker createContainer returned empty id");
+            }
+        } catch (...) {
+            failure = std::current_exception();
+        }
+    }
+
+    // ---- 6. Insert DB row ----
     if (!failure) {
         try {
             acc::db::InstanceRow row;
@@ -669,6 +759,14 @@ drogon::Task<InstanceDetail> InstanceService::create(
                                                     /*force=*/true);
         } catch (const std::exception& ex) {
             LOG_WARN << "rollback: container remove failed: " << ex.what();
+        }
+    }
+    if (!netholderId.empty()) {
+        try {
+            co_await deps_.docker->removeContainer(netholderId,
+                                                    /*force=*/true);
+        } catch (const std::exception& ex) {
+            LOG_WARN << "rollback: netholder remove failed: " << ex.what();
         }
     }
     if (wroteConfig) {
@@ -847,6 +945,21 @@ drogon::Task<bool> InstanceService::remove(std::string_view id)
             // Already gone — fine.
         } catch (const std::exception& ex) {
             LOG_WARN << "remove: removeContainer failed: " << ex.what();
+        }
+    }
+
+    // Stop+remove the lobby-keepalive netholder if one exists for this
+    // instance. We don't track netholder ids in the DB — looking up by the
+    // deterministic name (`netholder-<id>`) and tolerating DockerNotFound
+    // makes this idempotent for instances created without keepalive too.
+    {
+        const std::string netholderName = std::string{"netholder-"} + std::string{id};
+        try {
+            co_await deps_.docker->removeContainer(netholderName, /*force=*/true);
+        } catch (const acc::docker::DockerNotFound&) {
+            // No netholder for this instance — non-keepalive path.
+        } catch (const std::exception& ex) {
+            LOG_WARN << "remove: netholder remove failed: " << ex.what();
         }
     }
 

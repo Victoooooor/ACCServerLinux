@@ -286,6 +286,24 @@ ControllerConfig loadConfigFromEnv()
         c.instanceNetwork = trim(std::move(v));
     }
 
+    // Lobby-keepalive: opt-in. Mirrors the parseBool style used above for the
+    // read-only rootfs flag — accepts 1/true/yes/on (case-insensitive).
+    if (auto v = env("CONTROLLER_LOBBY_KEEPALIVE_ENABLED"); !v.empty()) {
+        std::string lower = v;
+        std::transform(lower.begin(), lower.end(), lower.begin(),
+                       [](unsigned char ch) {
+                           return static_cast<char>(std::tolower(ch));
+                       });
+        c.lobbyKeepaliveEnabled =
+            (lower == "1" || lower == "true" || lower == "yes" || lower == "on");
+    }
+    if (auto v = env("CONTROLLER_NETHOLDER_IMAGE"); !v.empty()) {
+        c.netholderImage = trim(std::move(v));
+    }
+    if (auto v = env("CONTROLLER_IPTABLES_INIT_IMAGE"); !v.empty()) {
+        c.iptablesInitImage = trim(std::move(v));
+    }
+
     // Cookie hardening defaults:
     //   1. Explicit override via CONTROLLER_SECURE_COOKIE wins.
     //   2. CONTROLLER_PUBLIC_BASE_URL=http://... → Secure=false (HTTP only;

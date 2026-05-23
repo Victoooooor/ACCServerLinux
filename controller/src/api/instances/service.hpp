@@ -251,6 +251,16 @@ struct ServiceDeps {
     std::string netholderImage{"alpine:3.21"};
     std::string iptablesInitImage{"acc-iptables-init:latest"};
 
+    // Master switch for the entire lobby-keepalive pipeline. When false
+    // (default), create() behaves exactly as before: the game container is
+    // attached directly to the instance bridge with no netholder, no init,
+    // no Kunos relay redirection. When true, create() inserts the netholder
+    // pause container + iptables-init in the lifecycle and the game
+    // container's NetworkMode flips to `container:netholder-<uuid>`. The
+    // wake-proxy still spawns either way — the relay listener it includes
+    // is harmless when no DNAT rule points at it.
+    bool lobbyKeepaliveEnabled{false};
+
     // ---- Log-tailing lifecycle hooks -----------------------------------
     // Wired by main.cpp to LogTailer so the controller starts streaming a
     // container's `docker logs` into the per-instance event bus the moment

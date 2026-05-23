@@ -159,6 +159,32 @@ struct ControllerConfig {
     // Default "acc-instances".
     std::string instanceNetwork{"acc-instances"};
 
+    // CONTROLLER_LOBBY_KEEPALIVE_ENABLED — opt-in switch for the lobby-
+    // session keepalive (netholder + iptables-init + wake-proxy MITM of
+    // accServer's TCP to Kunos:909). When false (default), instance create
+    // follows the classic bridged-instance path; when true, the controller
+    // inserts a netholder pause container + a one-shot iptables-init that
+    // installs the OUTPUT DNAT rule, and the game container is started with
+    // NetworkMode=container:netholder-<uuid> so it inherits the rule
+    // without holding NET_ADMIN. See acc-iptables-init/README.md and
+    // udp-wake-proxy/kunos.go.
+    //
+    // Requires:
+    //   * acc-iptables-init image built locally (or pulled into the daemon)
+    //   * Docker on the host capable of `--cap-add NET_ADMIN`
+    //   * KUNOS_RELAY_LISTEN set on the wake-proxy sidecar (already wired)
+    bool lobbyKeepaliveEnabled{false};
+
+    // CONTROLLER_NETHOLDER_IMAGE — image used for the per-instance pause
+    // container under the keepalive flow. Just needs `sleep` from busybox or
+    // similar; we default to Alpine.
+    std::string netholderImage{"alpine:3.21"};
+
+    // CONTROLLER_IPTABLES_INIT_IMAGE — image that joins the netholder's
+    // netns with CAP_NET_ADMIN and installs one iptables OUTPUT DNAT rule
+    // before exiting. Built from acc-iptables-init/.
+    std::string iptablesInitImage{"acc-iptables-init:latest"};
+
     // ---- Cookie hardening ----------------------------------------------
     // If true, auth/endpoints sets the `Secure` attribute on the session
     // cookie. We default to false ONLY when the listener is bound to

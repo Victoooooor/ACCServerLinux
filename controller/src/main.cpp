@@ -229,6 +229,13 @@ int main(int /*argc*/, char* /*argv*/[])
     svcDeps.instanceReadonlyRootfs = cfg.instanceReadonlyRootfs;
     // Task 9: instanceNetwork from CONTROLLER_INSTANCE_NETWORK (default acc-instances).
     svcDeps.instanceNetwork       = cfg.instanceNetwork;
+    // Lobby-keepalive (opt-in). When the operator sets
+    // CONTROLLER_LOBBY_KEEPALIVE_ENABLED=true, create() inserts a netholder
+    // + iptables-init container per instance and flips the game container's
+    // NetworkMode to share the netholder's netns. See acc-iptables-init/.
+    svcDeps.lobbyKeepaliveEnabled = cfg.lobbyKeepaliveEnabled;
+    svcDeps.netholderImage        = cfg.netholderImage;
+    svcDeps.iptablesInitImage     = cfg.iptablesInitImage;
     // Wire log-tailing: start a tail when an instance starts, drop it on
     // stop/remove. Without this the WS log endpoint subscribes to a bus that
     // nothing ever publishes to.

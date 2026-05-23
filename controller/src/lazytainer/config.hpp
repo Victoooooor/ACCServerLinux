@@ -49,6 +49,14 @@ struct SidecarConfig {
     // emitted as an env var or label.
     std::string targetContainerId;
 
+    // Optional override for PROXY_UPSTREAM_HOST. Empty (default) ⇒
+    // "acc-instance-<instanceId>" (the current bridged-instance pattern).
+    // Set to "netholder-<instanceId>" under the lobby-keepalive flow
+    // because the game container has NetworkMode=container:netholder-...
+    // and therefore no Docker DNS entry of its own — the netholder owns
+    // the bridge endpoint and answers DNS on the shared bridge.
+    std::string upstreamHost;
+
     // DEAD under wake-proxy — unused (full field removal deferred; touches the DTO/web schema).
     std::string netInterface{"eth0"};
 

@@ -303,6 +303,18 @@ ControllerConfig loadConfigFromEnv()
     if (auto v = env("CONTROLLER_IPTABLES_INIT_IMAGE"); !v.empty()) {
         c.iptablesInitImage = trim(std::move(v));
     }
+    if (auto v = env("CONTROLLER_MEMRECLAIM_ENABLED"); !v.empty()) {
+        std::string lower = trim(std::move(v));
+        std::transform(lower.begin(), lower.end(), lower.begin(),
+                       [](unsigned char ch) {
+                           return static_cast<char>(std::tolower(ch));
+                       });
+        c.memReclaimEnabled =
+            (lower == "1" || lower == "true" || lower == "yes" || lower == "on");
+    }
+    if (auto v = env("CONTROLLER_MEMRECLAIM_IMAGE"); !v.empty()) {
+        c.memReclaimImage = trim(std::move(v));
+    }
 
     // Cookie hardening defaults:
     //   1. Explicit override via CONTROLLER_SECURE_COOKIE wins.

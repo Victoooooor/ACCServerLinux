@@ -85,6 +85,42 @@ of defeating `docker pause`. Full byte-level detail in
 | W2 | Bare TCP SYN waking from lobby hover / scanners | 🟠 | **FIXED** — `tcpproxy.go` requires ≥64-byte PSH within 3 s before firing OnInbound (`09106ec`) |
 | W3 | LAN-client browser-ping variant (byte 4 = 0x01) | 🟠 | **FIXED** — classifier no longer pins byte 4 (`e354809`) |
 
+### Round 3 — privileged-sidecar surface introduced for paused-RAM reclaim
+
+New component: `acc-memreclaim` — short-lived sidecar that writes the
+target container's `cgroup-v2 memory.reclaim` file after `docker pause`.
+Opt-in via `CONTROLLER_MEMRECLAIM_ENABLED=true`. Default OFF.
+
+Hardening summary (Tier-A from the 2026-05-23 prior-turn analysis):
+
+| Surface | Hardening |
+|---|---|
+| Cap surface | `cap_drop ALL`, `cap_add DAC_OVERRIDE` only |
+| Image | `FROM scratch` + 1 static Go binary (~2 MB), digest-pin recommended |
+| Mount | single-file bind: `/sys/fs/cgroup/system.slice/docker-<full-id>.scope/memory.reclaim` → `/r:rw`. NOT `/sys/fs/cgroup` wholesale. |
+| Network | `none` — no DNS, no listener, no peer reachability |
+| Filesystem | `read_only=true` rootfs + `tmpfs:/tmp` 8 MiB |
+| Resources | mem=16 M, cpu=0.1, pids=8 |
+| Lifetime | autoRemove, ~10 ms typical |
+| Escape primitives | none — no SYS_ADMIN, no mount(), no pivot_root, no setns, no /proc, no /dev |
+
+Trust-boundary impact: comparable to `acc-iptables-init` (also one-shot
+privileged). Strictly less privileged on the cap axis (DAC_OVERRIDE <
+NET_ADMIN) but with `/sys` bind instead of netns join. Worst-case impact
+under image compromise + Tier-A: write garbage to ONE container's
+`memory.reclaim` file. Kernel parses + ignores invalid input; no
+container-escape primitive in the cap or mount set.
+
+Controller-side hardcoded validation:
+- `targetContainerId` must be 64 lowercase-hex chars before being
+  interpolated into the bind path (defence against future code paths
+  feeding non-Docker-id strings).
+- Spec asserted by unit tests: any regression that drops a cap, widens
+  the mount, removes `network=none`, or relaxes the rootfs flag fails
+  the test suite.
+
+Operator note: image digest pin recommended for production same as N4.
+
 ---
 
 ## 🔴 C1 — Game container → Docker socket-proxy → host root

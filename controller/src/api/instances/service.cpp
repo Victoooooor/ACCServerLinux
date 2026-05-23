@@ -444,6 +444,71 @@ acc::docker::ContainerCreateSpec buildIptablesInitSpec(
     return spec;
 }
 
+acc::docker::ContainerCreateSpec buildMemReclaimSpec(
+    std::string_view instanceId,
+    std::string_view targetContainerId,
+    std::string_view image,
+    std::uint64_t    bytes)
+{
+    acc::docker::ContainerCreateSpec spec;
+    spec.name  = std::string{"memreclaim-"} + std::string{instanceId};
+    spec.image = std::string{image};
+
+    // Single-file bind: ONE container's memory.reclaim, NOT the whole
+    // /sys/fs/cgroup tree. Docker's systemd-cgroup driver names scopes
+    // `docker-<full-id>.scope` under /sys/fs/cgroup/system.slice — the
+    // caller must pass the FULL container id (Docker's truncated 12-char
+    // short id would not resolve).
+    const std::string srcPath =
+        std::string{"/sys/fs/cgroup/system.slice/docker-"}
+        + std::string{targetContainerId} + ".scope/memory.reclaim";
+    acc::docker::VolumeMount m;
+    m.source   = srcPath;
+    m.target   = "/r";
+    m.type     = "bind";
+    m.readOnly = false;
+    spec.mounts.push_back(m);
+
+    // ---- Hardening posture (see acc-memreclaim/README.md threat model) ----
+    // No network reach. The binary doesn't dial anything; even DNS would
+    // be an attack surface, so we eliminate it.
+    spec.networkMode = std::string{"none"};
+    // DAC_OVERRIDE is the single cap we need: cgroup files are owned by
+    // root with mode 0200/0644 depending on kernel; even root inside a
+    // container can't write without DAC_OVERRIDE under cap_drop ALL.
+    // No SYS_ADMIN, no SYS_RESOURCE — those would be kitchen-sink caps
+    // and unnecessary; the kernel respects DAC for memory.reclaim and
+    // doesn't add cap checks beyond it.
+    spec.capDrop      = {"ALL"};
+    spec.capAdd       = {"DAC_OVERRIDE"};
+    spec.securityOpt  = {"no-new-privileges:true"};
+    // Lock the rootfs read-only; the binary writes ONLY to /r (the bind).
+    spec.readonlyRootfs = true;
+    spec.tmpfs          = {{"/tmp", "size=8m,mode=1777"}};
+    // Resource floor that's still plenty for one syscall + one write,
+    // ceiling that prevents fork-bomb or memory abuse if the binary is
+    // ever compromised.
+    spec.memoryBytes = 16LL * 1024 * 1024;
+    spec.nanoCpus    = 100'000'000LL;   // 0.1 CPU
+    spec.pidsLimit   = 8;
+    spec.autoRemove  = true;
+
+    spec.env = {
+        // 0 sentinel -> max int64 in the binary. Kernel clamps to actual
+        // RSS + returns EAGAIN once it can't reclaim more, which the
+        // binary treats as success.
+        bytes == 0
+            ? std::string{"BYTES=9223372036854775807"}
+            : std::string{"BYTES="} + std::to_string(bytes),
+    };
+
+    spec.labels = {
+        {"acc.controller.instance_id", std::string{instanceId}},
+        {"acc.controller.role",        "memreclaim"},
+    };
+    return spec;
+}
+
 // =========================================================================
 // InstanceService — implementation
 // =========================================================================
@@ -1026,6 +1091,17 @@ drogon::Task<void> InstanceService::pause(std::string_view id)
     row->updatedAt = deps_.now();
     acc::db::updateInstance(*conn, *row);
 
+    // Opt-in: trigger cgroup-v2 memory.reclaim to evict the paused
+    // instance's RSS to swap immediately rather than waiting for organic
+    // memory pressure. Fire-and-tolerant — a sidecar failure leaves
+    // RAM resident, which is the same observable state as having
+    // memReclaim off. See acc-memreclaim/README.md for the hardening
+    // posture; the spawn happens AFTER `docker pause` succeeds so the
+    // target cgroup is frozen (no thrashing risk on active pages).
+    if (deps_.memReclaimEnabled && !deps_.memReclaimImage.empty()) {
+        co_await reclaimPausedInstance(std::string{id}, *row->containerId);
+    }
+
     // Tell the wake-proxy to start the lobby-session heartbeat. Only fires
     // under keepalive — non-keepalive sidecars have no control HTTP server
     // and we'd just be timing out.
@@ -1035,6 +1111,87 @@ drogon::Task<void> InstanceService::pause(std::string_view id)
                                              std::move(tok),
                                              "pause");
         }
+    }
+    co_return;
+}
+
+drogon::Task<void> InstanceService::reclaimPausedInstance(
+    std::string instanceId, std::string targetContainerId)
+{
+    if (deps_.memReclaimImage.empty()) {
+        co_return;
+    }
+    // Defensive: only spawn if the target container id looks like a real
+    // Docker container id (64 hex chars). The cgroup path we hand the
+    // sidecar's bind mount is constructed from this string verbatim; we
+    // refuse anything that could escape into a different filesystem path.
+    const bool idLooksValid =
+        targetContainerId.size() == 64 &&
+        std::all_of(targetContainerId.begin(), targetContainerId.end(),
+                    [](char c) {
+                        return (c >= '0' && c <= '9') ||
+                               (c >= 'a' && c <= 'f');
+                    });
+    if (!idLooksValid) {
+        LOG_WARN << "memreclaim: refusing non-hex64 target container id";
+        co_return;
+    }
+
+    // Best-effort pre-clean of a leftover container with the deterministic
+    // name. Matches the netholder-recovery + iptables-init patterns —
+    // autoRemove cleans the happy path, but a previous in-flight crash
+    // could leave a name conflict for our create.
+    const std::string sidecarName =
+        std::string{"memreclaim-"} + instanceId;
+    try {
+        co_await deps_.docker->removeContainer(sidecarName, /*force=*/true);
+    } catch (const acc::docker::DockerNotFound&) {
+        // expected on the common path
+    } catch (const std::exception& ex) {
+        LOG_WARN << "memreclaim: pre-clean " << sidecarName
+                 << " failed (continuing): " << ex.what();
+    }
+
+    try {
+        const auto spec = buildMemReclaimSpec(
+            instanceId, targetContainerId, deps_.memReclaimImage);
+        auto inspect = co_await deps_.docker->createContainer(spec);
+        if (inspect.id.empty()) {
+            LOG_WARN << "memreclaim: createContainer returned empty id for "
+                     << instanceId;
+            co_return;
+        }
+        co_await deps_.docker->startContainer(inspect.id);
+
+        // Reclaim is bounded by the kernel walking the cgroup's LRU. For
+        // a 50-MiB paused container this finishes within a few ms; we
+        // give 10 s as a generous ceiling. A timeout here means the
+        // kernel is unusually busy or the binary hung — either way the
+        // pause itself already succeeded, so we log and return.
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds{10};
+        while (std::chrono::steady_clock::now() < deadline) {
+            try {
+                auto ins = co_await deps_.docker->inspectContainer(inspect.id);
+                if (!ins.state.running) {
+                    if (ins.state.exitCode != 0) {
+                        LOG_WARN << "memreclaim: exited with code "
+                                 << ins.state.exitCode
+                                 << " for instance " << instanceId;
+                    }
+                    co_return;
+                }
+            } catch (const acc::docker::DockerNotFound&) {
+                // autoRemove fired after clean exit — treat as success.
+                co_return;
+            }
+            co_await drogon::sleepCoro(drogon::app().getLoop(), 0.2);
+        }
+        LOG_WARN << "memreclaim: did not exit within 10s for instance "
+                 << instanceId;
+    } catch (const std::exception& ex) {
+        LOG_WARN << "memreclaim: spawn failed for " << instanceId
+                 << ": " << ex.what();
     }
     co_return;
 }

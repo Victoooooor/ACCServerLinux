@@ -185,6 +185,29 @@ struct ControllerConfig {
     // before exiting. Built from acc-iptables-init/.
     std::string iptablesInitImage{"acc-iptables-init:latest"};
 
+    // ---- Memory-reclaim sidecar (opt-in) -------------------------------
+    // CONTROLLER_MEMRECLAIM_ENABLED — when true, every successful pause()
+    // is followed by a short-lived privileged sidecar spawn that writes
+    // to the target container's cgroup-v2 memory.reclaim file. Frees
+    // paused-instance RSS immediately instead of waiting for organic
+    // memory pressure. Default OFF (paused containers stay resident; the
+    // kernel's LRU + pressure path handles eviction correctly at low
+    // scale). See acc-memreclaim/README.md for the threat model.
+    //
+    // Requires:
+    //   * acc-memreclaim image built locally
+    //   * Host on cgroup-v2 (default on Docker 29 with systemd cgroup
+    //     driver — verified at runtime by inspecting the bind path; the
+    //     sidecar exits non-zero if the file doesn't exist)
+    //   * Swap configured on the host (`swapon --show`) — without swap,
+    //     reclaim still drops file-backed pages but anon pages have
+    //     nowhere to go and may OOM the paused container
+    bool memReclaimEnabled{false};
+
+    // CONTROLLER_MEMRECLAIM_IMAGE — image to spawn for the reclaim
+    // operation. Built from acc-memreclaim/. Pin by digest in production.
+    std::string memReclaimImage{"acc-memreclaim:latest"};
+
     // ---- Cookie hardening ----------------------------------------------
     // If true, auth/endpoints sets the `Secure` attribute on the session
     // cookie. We default to false ONLY when the listener is bound to

@@ -247,6 +247,8 @@ int main(int /*argc*/, char* /*argv*/[])
     svcDeps.lobbyKeepaliveEnabled = cfg.lobbyKeepaliveEnabled;
     svcDeps.netholderImage        = cfg.netholderImage;
     svcDeps.iptablesInitImage     = cfg.iptablesInitImage;
+    svcDeps.memReclaimEnabled     = cfg.memReclaimEnabled;
+    svcDeps.memReclaimImage       = cfg.memReclaimImage;
     // Wire log-tailing: start a tail when an instance starts, drop it on
     // stop/remove. Without this the WS log endpoint subscribes to a bus that
     // nothing ever publishes to.

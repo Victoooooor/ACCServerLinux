@@ -261,6 +261,23 @@ struct ServiceDeps {
     // is harmless when no DNAT rule points at it.
     bool lobbyKeepaliveEnabled{false};
 
+    // ---- Memory-reclaim sidecar (opt-in) -------------------------------
+    // When `memReclaimEnabled` is true, pause() spawns a short-lived
+    // privileged sidecar (acc-memreclaim) right after `docker pause`
+    // succeeds. The sidecar writes a byte count to the target container's
+    // cgroup-v2 `memory.reclaim` file, evicting anon pages to swap and
+    // dropping clean file-backed pages immediately rather than waiting
+    // for organic memory pressure.
+    //
+    // Default OFF — only useful when the operator has many paused
+    // instances on a memory-tight host. At low scale the kernel's LRU +
+    // pressure path handles eviction correctly without any sidecar.
+    //
+    // Hardening posture documented in acc-memreclaim/README.md +
+    // docs/audit-security-selfhosted.md (Round-3 entry).
+    bool memReclaimEnabled{false};
+    std::string memReclaimImage{"acc-memreclaim:latest"};
+
     // ---- Log-tailing lifecycle hooks -----------------------------------
     // Wired by main.cpp to LogTailer so the controller starts streaming a
     // container's `docker logs` into the per-instance event bus the moment
@@ -323,6 +340,13 @@ public:
     [[nodiscard]] std::optional<InstanceDetail> get(std::string_view id);
     [[nodiscard]] std::optional<acc::instance::InstanceConfig> getConfig(
         std::string_view id);
+
+    // Private helper for pause(): spawn acc-memreclaim against the
+    // freshly-paused container's cgroup-v2 memory.reclaim file. Public on
+    // the class so tests can invoke it directly without round-tripping
+    // through pause(). Fire-and-tolerant — failures logged + swallowed.
+    drogon::Task<void> reclaimPausedInstance(
+        std::string instanceId, std::string targetContainerId);
 
     // Lookup the per-instance internal callback token. Used by the
     // /api/internal/* handler to validate the X-Lazytainer-Token header.
@@ -409,6 +433,31 @@ private:
     std::string_view kunosIp   = "131.153.158.178",
     std::uint16_t    kunosPort = 909,
     std::uint16_t    relayPort = 9090);
+
+// Build the spec for the one-shot acc-memreclaim container. Triggered by
+// the controller's pause() right after `docker pause` succeeds, writes the
+// byte count to the target container's cgroup-v2 `memory.reclaim`, exits.
+// See acc-memreclaim/README.md for the threat-model walkthrough.
+//
+// Hardening (Tier-A from the 2026-05-23 audit):
+//   * scratch image + static binary (~3 MB)
+//   * cap_drop ALL, cap_add DAC_OVERRIDE only (narrow cap; bypasses DAC
+//     on the bind-mounted file — no syscall power)
+//   * network=none (no listener, no client, no DNS)
+//   * read-only rootfs + tmpfs /tmp (8 MiB)
+//   * single-file bind mount: ONE container's memory.reclaim path
+//     (NOT /sys/fs/cgroup wholesale)
+//   * pids=8, mem=16M, cpu=0.1
+//   * autoRemove, no-new-privileges, lifetime ~10 ms typical
+//
+// Cgroup path is computed from the FULL container id (Docker's systemd-
+// cgroup driver names scopes `docker-<full-id>.scope`). Caller must pass
+// the full id, not the truncated short id Docker prints in `ps`.
+[[nodiscard]] acc::docker::ContainerCreateSpec buildMemReclaimSpec(
+    std::string_view instanceId,
+    std::string_view targetContainerId,
+    std::string_view image,
+    std::uint64_t    bytes = 0);    // 0 == "max int64" sentinel
 
 // Generate a fresh 128-bit UUID (version 4) as a lowercase hex string with
 // dashes (8-4-4-4-12). Uses OpenSSL RAND_bytes for entropy.

@@ -1497,3 +1497,144 @@ TEST(InstanceServiceFreeHelpers, BuildIptablesInitSpec_AutoRemoveAfterExit)
     ASSERT_TRUE(spec.autoRemove.has_value());
     EXPECT_TRUE(*spec.autoRemove);
 }
+
+// =========================================================================
+// buildMemReclaimSpec — Tier-A hardening invariants
+//
+// Every field on this spec is security-relevant; the threat-model analysis
+// in acc-memreclaim/README.md only holds if every hardening flag the
+// controller emits actually lands on the container. These tests guard the
+// posture against future regressions: anyone who weakens the spec breaks a
+// test and has to justify it in review.
+// =========================================================================
+
+TEST(InstanceServiceFreeHelpers, BuildMemReclaimSpec_NameAndImage)
+{
+    const std::string cid(64, '0');
+    auto spec = buildMemReclaimSpec("inst-abc", cid, "acc-memreclaim:latest");
+    EXPECT_EQ(spec.name, "memreclaim-inst-abc");
+    EXPECT_EQ(spec.image, "acc-memreclaim:latest");
+}
+
+TEST(InstanceServiceFreeHelpers, BuildMemReclaimSpec_CapDropAllExceptDacOverride)
+{
+    auto spec = buildMemReclaimSpec(
+        "inst-abc", std::string(64, '0'), "acc-memreclaim:latest");
+    // The whole hardening posture rests on these two lines: drop the
+    // default cap set entirely, then add ONLY the narrow cap that
+    // bypasses DAC on the bind-mounted file. Adding any other cap here
+    // expands the blast radius of an image compromise.
+    ASSERT_EQ(spec.capDrop.size(), 1u);
+    EXPECT_EQ(spec.capDrop[0], "ALL");
+    ASSERT_EQ(spec.capAdd.size(), 1u);
+    EXPECT_EQ(spec.capAdd[0], "DAC_OVERRIDE");
+}
+
+TEST(InstanceServiceFreeHelpers, BuildMemReclaimSpec_NetworkNone)
+{
+    auto spec = buildMemReclaimSpec(
+        "inst-abc", std::string(64, '0'), "acc-memreclaim:latest");
+    ASSERT_TRUE(spec.networkMode.has_value());
+    // network=none means no veth, no DNS, no peer reachability — the
+    // sidecar literally cannot talk to anything other than the kernel.
+    EXPECT_EQ(*spec.networkMode, "none");
+}
+
+TEST(InstanceServiceFreeHelpers, BuildMemReclaimSpec_NoNewPrivilegesSet)
+{
+    auto spec = buildMemReclaimSpec(
+        "inst-abc", std::string(64, '0'), "acc-memreclaim:latest");
+    bool seen = false;
+    for (const auto& opt : spec.securityOpt) {
+        if (opt == "no-new-privileges:true") { seen = true; break; }
+    }
+    EXPECT_TRUE(seen) << "no-new-privileges must be set to block setuid escalation";
+}
+
+TEST(InstanceServiceFreeHelpers, BuildMemReclaimSpec_ReadonlyRootfsWithTmpfs)
+{
+    auto spec = buildMemReclaimSpec(
+        "inst-abc", std::string(64, '0'), "acc-memreclaim:latest");
+    ASSERT_TRUE(spec.readonlyRootfs.has_value());
+    EXPECT_TRUE(*spec.readonlyRootfs);
+    // /tmp tmpfs is the ONLY writable surface besides the bind-mounted
+    // cgroup file. Verifies the upper bound on tmpfs size so a compromised
+    // binary cannot exhaust host memory via tmpfs writes.
+    ASSERT_EQ(spec.tmpfs.size(), 1u);
+    EXPECT_EQ(spec.tmpfs[0].first, "/tmp");
+    EXPECT_NE(spec.tmpfs[0].second.find("size="), std::string::npos);
+}
+
+TEST(InstanceServiceFreeHelpers, BuildMemReclaimSpec_ResourceLimits)
+{
+    auto spec = buildMemReclaimSpec(
+        "inst-abc", std::string(64, '0'), "acc-memreclaim:latest");
+    ASSERT_TRUE(spec.memoryBytes.has_value());
+    ASSERT_TRUE(spec.nanoCpus.has_value());
+    ASSERT_TRUE(spec.pidsLimit.has_value());
+    EXPECT_LE(*spec.memoryBytes, 64LL * 1024 * 1024);
+    EXPECT_LE(*spec.nanoCpus,    1'000'000'000LL);  // <= 1 CPU
+    EXPECT_LE(*spec.pidsLimit,   32);
+}
+
+TEST(InstanceServiceFreeHelpers, BuildMemReclaimSpec_AutoRemove)
+{
+    auto spec = buildMemReclaimSpec(
+        "inst-abc", std::string(64, '0'), "acc-memreclaim:latest");
+    ASSERT_TRUE(spec.autoRemove.has_value());
+    EXPECT_TRUE(*spec.autoRemove);
+}
+
+TEST(InstanceServiceFreeHelpers, BuildMemReclaimSpec_BindMountsExactlyOneCgroupFile)
+{
+    const std::string cid(64, 'a');
+    auto spec = buildMemReclaimSpec(
+        "inst-xyz", cid, "acc-memreclaim:latest");
+    // Tier-A's most important invariant: EXACTLY one bind mount, and it
+    // points at ONE container's memory.reclaim file — not at the cgroup
+    // root or anywhere else. A regression to a broader mount widens the
+    // blast radius from "DoS this one container" to "DoS any cgroup".
+    ASSERT_EQ(spec.mounts.size(), 1u);
+    const auto& m = spec.mounts[0];
+    EXPECT_EQ(m.type, "bind");
+    EXPECT_FALSE(m.readOnly);
+    EXPECT_EQ(m.target, "/r");
+    // Source MUST be the systemd-cgroup driver path for this specific
+    // container id, AND end with /memory.reclaim — never a directory.
+    const std::string expected =
+        std::string{"/sys/fs/cgroup/system.slice/docker-"} + cid + ".scope/memory.reclaim";
+    EXPECT_EQ(m.source, expected);
+}
+
+TEST(InstanceServiceFreeHelpers, BuildMemReclaimSpec_BytesEnvDefaultMaxInt64)
+{
+    auto spec = buildMemReclaimSpec(
+        "inst-abc", std::string(64, '0'), "acc-memreclaim:latest");
+    bool seenMax = false;
+    for (const auto& e : spec.env) {
+        if (e == "BYTES=9223372036854775807") { seenMax = true; break; }
+    }
+    EXPECT_TRUE(seenMax) << "default BYTES must be max int64 — kernel clamps to actual RSS";
+}
+
+TEST(InstanceServiceFreeHelpers, BuildMemReclaimSpec_BytesEnvOverrideForwarded)
+{
+    auto spec = buildMemReclaimSpec(
+        "inst-abc", std::string(64, '0'), "acc-memreclaim:latest", 1048576);
+    bool seen = false;
+    for (const auto& e : spec.env) {
+        if (e == "BYTES=1048576") { seen = true; break; }
+    }
+    EXPECT_TRUE(seen) << "explicit byte count must reach the binary";
+}
+
+TEST(InstanceServiceFreeHelpers, BuildMemReclaimSpec_LabelsCarryInstanceAndRole)
+{
+    auto spec = buildMemReclaimSpec(
+        "inst-abc", std::string(64, '0'), "acc-memreclaim:latest");
+    // The operator-tooling expectation is that every controller-spawned
+    // container is queryable by label. memreclaim follows the same
+    // contract as netholder + iptables-init.
+    EXPECT_EQ(spec.labels.at("acc.controller.instance_id"), "inst-abc");
+    EXPECT_EQ(spec.labels.at("acc.controller.role"),        "memreclaim");
+}

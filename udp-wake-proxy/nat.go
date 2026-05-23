@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"net"
 	"sync"
 	"time"
@@ -21,6 +22,7 @@ type flow struct {
 type UDPNAT struct {
 	listenSpec  string
 	upstreamStr string
+	listenPort  uint16        // listenSpec's port; used by the ping-probe classifier
 	onInbound   func()        // called per inbound datagram (wake trigger; debounced by caller)
 	idle        time.Duration // evict flows idle longer than this
 	ln          *net.UDPConn
@@ -30,8 +32,39 @@ type UDPNAT struct {
 }
 
 func NewUDPNAT(listenSpec, upstream string, onInbound func(), idle time.Duration) *UDPNAT {
-	return &UDPNAT{listenSpec: listenSpec, upstreamStr: upstream, onInbound: onInbound,
+	// Parse the listen port up front so the per-packet classifier can compare
+	// without re-allocating. Failure to parse is non-fatal: listenPort==0 just
+	// means the classifier won't ever match (every packet falls to the
+	// forward path), which is the safe default if the operator passed a name.
+	var port uint16
+	if _, p, err := net.SplitHostPort(listenSpec); err == nil {
+		if pa, err := net.LookupPort("udp", p); err == nil {
+			port = uint16(pa) //nolint:gosec
+		}
+	}
+	return &UDPNAT{listenSpec: listenSpec, upstreamStr: upstream,
+		listenPort: port, onInbound: onInbound,
 		idle: idle, flows: map[string]*flow{}, quit: make(chan struct{})}
+}
+
+// isBrowserPingProbe reports whether `pkt` is the ACC server-browser latency
+// probe — a stateless 7-byte UDP datagram of the form
+//
+//	0x17 <3-byte nonce> 0x00 <serverUdpPort u16 LE>
+//
+// The trailing 2 bytes encode the destination server's UDP listen port (so
+// `9231` → `0f 24`, `9235` → `13 24`). The server's correct reply is to echo
+// the exact 7 bytes back to the source. Confirmed empirically across multiple
+// instances and time — see docs/wake-proxy-protocol.md.
+//
+// Treating these probes as "not real activity" is what makes wake-on-idle
+// viable for a lobby-listed server: hundreds of clients refreshing the
+// browser would otherwise keep the idle timer permanently reset.
+func isBrowserPingProbe(pkt []byte, listenPort uint16) bool {
+	return len(pkt) == 7 &&
+		pkt[0] == 0x17 &&
+		pkt[4] == 0x00 &&
+		binary.LittleEndian.Uint16(pkt[5:7]) == listenPort
 }
 
 func (n *UDPNAT) LocalAddr() string { return n.ln.LocalAddr().String() }
@@ -47,6 +80,11 @@ func (n *UDPNAT) Start() error {
 	}
 	if n.ln, err = net.ListenUDP("udp", la); err != nil {
 		return err
+	}
+	// Refresh listenPort from the actually-bound address — the ctor's parse
+	// returns 0 for placeholder ":0" listens (common in tests).
+	if addr, ok := n.ln.LocalAddr().(*net.UDPAddr); ok {
+		n.listenPort = uint16(addr.Port) //nolint:gosec
 	}
 	go n.readLoop()
 	go n.reaper()
@@ -73,10 +111,19 @@ func (n *UDPNAT) readLoop() {
 		if err != nil {
 			return
 		}
+		pkt := buf[:m]
+		// Browser-ping probes are answered locally without waking the instance
+		// or resetting the idle timer. This is the entire reason a lobby-listed
+		// server can still go idle: query-list refreshes from hundreds of
+		// clients would otherwise count as activity.
+		if isBrowserPingProbe(pkt, n.listenPort) {
+			n.ln.WriteToUDP(pkt, client) //nolint:errcheck
+			continue
+		}
 		if n.onInbound != nil {
 			n.onInbound()
 		}
-		n.forward(client, buf[:m])
+		n.forward(client, pkt)
 	}
 }
 

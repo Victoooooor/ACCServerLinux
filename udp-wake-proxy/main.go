@@ -40,6 +40,24 @@ func main() {
 	ctl := NewControl(wakeURL, pauseURL, token, 5*time.Second, idle)
 	ctl.Start()
 
+	// Optional: lobby-session keepalive. When KUNOS_RELAY_LISTEN is set, the
+	// instance container's iptables redirects accServer's outbound TCP to
+	// `131.153.158.178:909` here. We pass through bytes when accServer is
+	// running and emit the static heartbeat ourselves while it's paused, so
+	// the registered server stays listed without faking registration. Default
+	// upstream is the production Kunos endpoint; override only for tests.
+	relayListen := env("KUNOS_RELAY_LISTEN", "") // e.g. "0.0.0.0:9090"
+	if relayListen != "" {
+		upstream := env("KUNOS_UPSTREAM", "131.153.158.178:909")
+		hb := envd("KUNOS_HEARTBEAT_INTERVAL", 30*time.Second)
+		relay := NewKunosRelay(relayListen, upstream, hb)
+		if err := relay.Start(); err != nil {
+			log.Fatalf("kunos-relay: %v", err)
+		}
+		ctl.SetRelay(relay)
+		log.Printf("kunos-relay %s -> %s (heartbeat %s)", relayListen, upstream, hb)
+	}
+
 	if udpL != "" {
 		n := NewUDPNAT("0.0.0.0:"+udpL, upHost+":"+udpU, ctl.OnInbound, flowIdle)
 		if err := n.Start(); err != nil {

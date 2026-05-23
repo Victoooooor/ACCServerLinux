@@ -10,13 +10,22 @@ import (
 // a slow controller from blocking goroutines indefinitely.
 var httpClient = &http.Client{Timeout: 5 * time.Second}
 
+// LobbyKeepalive is the subset of KunosRelay that Control needs, expressed as
+// an interface so tests can inject a counting fake and so the relay field can
+// be nil in non-relay configurations without sprinkling nil checks.
+type LobbyKeepalive interface {
+	Pause()
+	Wake()
+}
+
 type Control struct {
 	wakeURL, pauseURL, token string
 	debounce, idle           time.Duration
 	mu                       sync.Mutex
 	lastInbound              time.Time
 	lastWake                 time.Time
-	paused                   bool // our belief; pause/wake are idempotent on the controller
+	paused                   bool           // our belief; pause/wake are idempotent on the controller
+	relay                    LobbyKeepalive // optional — sustains the Kunos session while paused
 	quit                     chan struct{}
 }
 
@@ -49,11 +58,22 @@ func (c *Control) post(url string) {
 	}
 }
 
+// SetRelay attaches an optional LobbyKeepalive that Pause/Wake transitions
+// will drive in lockstep with the controller HTTP callbacks. Pass nil to
+// disable. Intended for one-shot wiring at startup — not safe to call
+// concurrently with active OnInbound or loop ticks.
+func (c *Control) SetRelay(r LobbyKeepalive) {
+	c.mu.Lock()
+	c.relay = r
+	c.mu.Unlock()
+}
+
 func (c *Control) OnInbound() {
 	now := time.Now()
 	c.mu.Lock()
 	c.lastInbound = now
 	fire := c.paused && now.Sub(c.lastWake) > c.debounce
+	relay := c.relay
 	if fire {
 		c.lastWake = now
 		c.paused = false
@@ -62,6 +82,13 @@ func (c *Control) OnInbound() {
 	// Fire asynchronously so the UDP read loop is not blocked by the HTTP call.
 	// The fire decision is already committed under the lock above; no duplicate fires.
 	if fire {
+		// Wake the relay BEFORE the controller call so the upstream->client
+		// forwarder stops dropping bytes the moment accServer resumes (kernel
+		// SIGCONT delivery races the HTTP roundtrip; flipping our flag first
+		// guarantees we never drop a post-wake byte).
+		if relay != nil {
+			relay.Wake()
+		}
 		go c.post(c.wakeURL) // first packet may be lost during unpause; ACC client retransmits
 	}
 }
@@ -82,13 +109,26 @@ func (c *Control) loop() {
 		case <-t.C:
 			c.mu.Lock()
 			idleNow := !c.paused && time.Since(c.lastInbound) > c.idle
+			relay := c.relay
 			if idleNow {
 				c.paused = true
 			}
 			c.mu.Unlock()
 			// Fire asynchronously — same reasoning as OnInbound above.
 			if idleNow {
-				go c.post(c.pauseURL)
+				// Order: post first, then relay.Pause. Posting starts the
+				// controller's `docker pause` (which freezes accServer);
+				// only after that does the relay need to take over the
+				// upstream socket. The reverse order would briefly have BOTH
+				// accServer and the relay emitting heartbeats — harmless
+				// but messy.
+				pauseURL := c.pauseURL
+				go func() {
+					c.post(pauseURL)
+					if relay != nil {
+						relay.Pause()
+					}
+				}()
 			}
 		}
 	}

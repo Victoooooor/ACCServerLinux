@@ -236,6 +236,21 @@ struct ServiceDeps {
     // CONTROLLER_INSTANCE_NETWORK env var (default "acc-instances").
     std::string instanceNetwork{"acc-instances"};
 
+    // ---- Lobby-session keepalive support -------------------------------
+    // To intercept accServer's outbound TCP to Kunos (and route it through
+    // the wake-proxy sidecar) we need an iptables OUTPUT DNAT rule inside
+    // the instance's network namespace. To keep cap_drop ALL on the game
+    // container we use a Kubernetes-style pause container ("netholder") to
+    // own the netns, plus a short-lived init container that joins the
+    // netns with CAP_NET_ADMIN and installs the rule. See
+    // udp-wake-proxy/kunos.go and acc-iptables-init/.
+    //
+    // netholderImage: pause container, just runs `sleep infinity`. Defaults
+    //                 to a small Alpine. cap_drop ALL.
+    // iptablesInitImage: one-shot installer; see acc-iptables-init/.
+    std::string netholderImage{"alpine:3.21"};
+    std::string iptablesInitImage{"acc-iptables-init:latest"};
+
     // ---- Log-tailing lifecycle hooks -----------------------------------
     // Wired by main.cpp to LogTailer so the controller starts streaming a
     // container's `docker logs` into the per-instance event bus the moment
@@ -339,6 +354,10 @@ private:
 // The instance connects to this bridge rather than running host-net; the
 // wake-proxy sidecar joins the same network and reaches the instance by
 // Docker-DNS name. No host portBindings on the instance (proxy publishes).
+// `instanceNetwork` accepts either a Docker network name (e.g. "acc-instances")
+// or a `container:<name>` reference. The latter is what the netholder model
+// uses: the game container joins the netholder's already-set-up netns,
+// inheriting its iptables rules without holding NET_ADMIN itself.
 [[nodiscard]] acc::docker::ContainerCreateSpec buildAccContainerSpec(
     std::string_view              instanceId,
     std::string_view              accImage,
@@ -353,6 +372,33 @@ private:
     std::string_view              logMaxFiles     = "3",
     bool                          readonlyRootfs  = false,
     std::string_view              instanceNetwork = "acc-instances");
+
+// Build the spec for the netholder pause container. It owns the network
+// namespace shared by the iptables-init container and the actual instance
+// container, so iptables rules installed at startup persist for the lifetime
+// of the netholder. Just runs `sleep infinity` — minimal attack surface,
+// cap_drop ALL, ~16MB memory cap. Naming convention: `netholder-<uuid>`.
+[[nodiscard]] acc::docker::ContainerCreateSpec buildNetholderSpec(
+    std::string_view instanceId,
+    std::string_view image,
+    std::string_view instanceNetwork = "acc-instances");
+
+// Build the spec for the one-shot iptables-init container. Joins the
+// netholder's netns via `--network=container:netholder-<uuid>`, requires
+// CAP_NET_ADMIN to write the OUTPUT DNAT rule, exits as soon as the rule is
+// installed. autoRemove=true so the controller doesn't need to clean it up.
+//
+// Env (forwarded to acc-iptables-init/setup.sh):
+//   WAKE_PROXY_HOST  Docker DNS name of the wake-proxy on the bridge
+//                    (typically "wake-proxy-<uuid>").
+//   KUNOS_IP / KUNOS_PORT / WAKE_PROXY_PORT  optional overrides.
+[[nodiscard]] acc::docker::ContainerCreateSpec buildIptablesInitSpec(
+    std::string_view instanceId,
+    std::string_view image,
+    std::string_view wakeProxyHost,
+    std::string_view kunosIp   = "131.153.158.178",
+    std::uint16_t    kunosPort = 909,
+    std::uint16_t    relayPort = 9090);
 
 // Generate a fresh 128-bit UUID (version 4) as a lowercase hex string with
 // dashes (8-4-4-4-12). Uses OpenSSL RAND_bytes for entropy.

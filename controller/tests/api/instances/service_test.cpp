@@ -1271,3 +1271,96 @@ TEST_F(InstanceServiceTest, CreatePassesInstanceNetworkToSidecarConfig)
     EXPECT_EQ(fake_sidecar_->lastSpawnCfg->network, "custom-bridge-99")
         << "sidecar must join the same network as its paired ACC instance";
 }
+
+// =========================================================================
+// Phase B: lobby-keepalive helpers (netholder + iptables-init specs)
+// =========================================================================
+
+TEST(InstanceServiceFreeHelpers, BuildNetholderSpec_NamedPerInstance_OnBridge)
+{
+    auto spec = buildNetholderSpec("abc-id", "alpine:3.21", "acc-instances");
+    EXPECT_EQ(spec.name, "netholder-abc-id");
+    EXPECT_EQ(spec.image, "alpine:3.21");
+    ASSERT_TRUE(spec.networkMode.has_value());
+    EXPECT_EQ(*spec.networkMode, "acc-instances");
+    // Pause container only ever runs `sleep infinity`.
+    ASSERT_EQ(spec.cmd.size(), 2u);
+    EXPECT_EQ(spec.cmd[0], "sleep");
+    EXPECT_EQ(spec.cmd[1], "infinity");
+}
+
+TEST(InstanceServiceFreeHelpers, BuildNetholderSpec_HardenedPosture)
+{
+    auto spec = buildNetholderSpec("abc-id", "alpine:3.21");
+    // cap_drop ALL, no-new-privileges, read-only rootfs, nobody user. Tight.
+    EXPECT_EQ(spec.capDrop, std::vector<std::string>{"ALL"});
+    EXPECT_TRUE(spec.capAdd.empty()) << "netholder must NEVER hold any cap";
+    EXPECT_EQ(spec.securityOpt,
+              std::vector<std::string>{"no-new-privileges:true"});
+    ASSERT_TRUE(spec.readonlyRootfs.has_value());
+    EXPECT_TRUE(*spec.readonlyRootfs);
+    ASSERT_TRUE(spec.user.has_value());
+    EXPECT_EQ(*spec.user, "65534:65534");
+    // Tight resource cap — sleep needs almost nothing.
+    ASSERT_TRUE(spec.memoryBytes.has_value());
+    EXPECT_LE(*spec.memoryBytes, 32LL * 1024 * 1024);
+    ASSERT_TRUE(spec.pidsLimit.has_value());
+    EXPECT_LE(*spec.pidsLimit, 32);
+}
+
+TEST(InstanceServiceFreeHelpers, BuildNetholderSpec_RestartsOnHostReboot)
+{
+    auto spec = buildNetholderSpec("abc-id", "alpine:3.21");
+    // The shared netns dies with the netholder; on host/daemon restart the
+    // netholder MUST come back so the iptables rule + lobby session can be
+    // re-armed by the controller's reconciler.
+    ASSERT_TRUE(spec.restartPolicy.has_value());
+    EXPECT_EQ(spec.restartPolicy->name, "unless-stopped");
+}
+
+TEST(InstanceServiceFreeHelpers, BuildIptablesInitSpec_JoinsNetholderNetns)
+{
+    auto spec = buildIptablesInitSpec("abc-id", "acc-iptables-init:latest",
+                                       "wake-proxy-abc-id");
+    EXPECT_EQ(spec.image, "acc-iptables-init:latest");
+    ASSERT_TRUE(spec.networkMode.has_value());
+    EXPECT_EQ(*spec.networkMode, "container:netholder-abc-id")
+        << "init must share the netholder's netns so iptables writes there";
+}
+
+TEST(InstanceServiceFreeHelpers, BuildIptablesInitSpec_OnlyNetAdminAdded)
+{
+    auto spec = buildIptablesInitSpec("abc-id", "acc-iptables-init:latest",
+                                       "wake-proxy-abc-id");
+    EXPECT_EQ(spec.capDrop, std::vector<std::string>{"ALL"});
+    ASSERT_EQ(spec.capAdd.size(), 1u);
+    EXPECT_EQ(spec.capAdd[0], "NET_ADMIN")
+        << "init must hold NET_ADMIN (and nothing else)";
+    EXPECT_EQ(spec.securityOpt,
+              std::vector<std::string>{"no-new-privileges:true"});
+}
+
+TEST(InstanceServiceFreeHelpers, BuildIptablesInitSpec_EnvDrivesSetupSh)
+{
+    auto spec = buildIptablesInitSpec("abc-id", "acc-iptables-init:latest",
+                                       "wake-proxy-abc-id",
+                                       "131.153.158.178", 909, 9090);
+    auto has = [&](const std::string& kv) {
+        for (const auto& e : spec.env) if (e == kv) return true;
+        return false;
+    };
+    EXPECT_TRUE(has("WAKE_PROXY_HOST=wake-proxy-abc-id"));
+    EXPECT_TRUE(has("KUNOS_IP=131.153.158.178"));
+    EXPECT_TRUE(has("KUNOS_PORT=909"));
+    EXPECT_TRUE(has("WAKE_PROXY_PORT=9090"));
+}
+
+TEST(InstanceServiceFreeHelpers, BuildIptablesInitSpec_AutoRemoveAfterExit)
+{
+    auto spec = buildIptablesInitSpec("abc-id", "acc-iptables-init:latest",
+                                       "wake-proxy-abc-id");
+    // The init runs once and exits; autoRemove avoids accumulating dead
+    // containers in `docker ps -a` over the operator's lifetime.
+    ASSERT_TRUE(spec.autoRemove.has_value());
+    EXPECT_TRUE(*spec.autoRemove);
+}

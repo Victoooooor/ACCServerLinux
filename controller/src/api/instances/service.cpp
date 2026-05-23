@@ -317,6 +317,107 @@ acc::docker::ContainerCreateSpec buildAccContainerSpec(
     return spec;
 }
 
+// -----------------------------------------------------------------------------
+// Lobby-keepalive lifecycle: netholder + iptables-init container specs.
+// -----------------------------------------------------------------------------
+//
+// Rationale and lifecycle are documented in acc-iptables-init/README.md.
+// One paragraph here: the game container must run with cap_drop ALL, but the
+// outbound TCP redirect to the wake-proxy requires CAP_NET_ADMIN to install
+// an iptables rule. We satisfy both by parking the netns in a separate pause
+// container (the netholder), running a short-lived init container with
+// NET_ADMIN that joins the netns and installs the rule, then starting the
+// game container with `--network=container:netholder-<uuid>` so it inherits
+// the netns and the rule without holding the cap.
+
+acc::docker::ContainerCreateSpec buildNetholderSpec(
+    std::string_view instanceId,
+    std::string_view image,
+    std::string_view instanceNetwork)
+{
+    acc::docker::ContainerCreateSpec spec;
+    spec.name        = std::string{"netholder-"} + std::string{instanceId};
+    spec.image       = std::string{image};
+    spec.cmd         = {"sleep", "infinity"};
+    spec.networkMode = std::string{instanceNetwork};
+
+    // Tightest possible posture for a do-nothing process. The netholder owns
+    // the netns but otherwise has zero job; no caps, read-only rootfs, nobody
+    // user, miniscule resource cap.
+    spec.user           = std::string{"65534:65534"};
+    spec.capDrop        = {"ALL"};
+    spec.securityOpt    = {"no-new-privileges:true"};
+    spec.readonlyRootfs = true;
+    spec.memoryBytes    = 16LL * 1024 * 1024;   // 16 MiB
+    spec.nanoCpus       = 50'000'000LL;          // 0.05 CPU
+    spec.pidsLimit      = 16;
+
+    // Survive controller / daemon restarts — without the netholder, the
+    // shared netns and its iptables rule disappear and the instance loses
+    // its lobby keepalive on next start.
+    acc::docker::RestartPolicy rp;
+    rp.name              = "unless-stopped";
+    rp.maximumRetryCount = 0;
+    spec.restartPolicy   = rp;
+
+    spec.labels = {
+        {"acc.controller.instance_id", std::string{instanceId}},
+        {"acc.controller.role",        "netholder"},
+    };
+
+    // Cap log growth — sleep produces nothing, but the policy is the same
+    // everywhere on the platform.
+    acc::docker::ContainerLogConfig lc;
+    lc.driver = "json-file";
+    lc.opts   = {{"max-size", "1m"}, {"max-file", "1"}};
+    spec.logConfig = lc;
+
+    return spec;
+}
+
+acc::docker::ContainerCreateSpec buildIptablesInitSpec(
+    std::string_view instanceId,
+    std::string_view image,
+    std::string_view wakeProxyHost,
+    std::string_view kunosIp,
+    std::uint16_t    kunosPort,
+    std::uint16_t    relayPort)
+{
+    acc::docker::ContainerCreateSpec spec;
+    spec.name  = std::string{"iptables-init-"} + std::string{instanceId};
+    spec.image = std::string{image};
+
+    // Join the netholder's netns. The init container does not get its own
+    // bridge endpoint; it operates entirely in the namespace owned by the
+    // netholder.
+    spec.networkMode = std::string{"container:netholder-"}
+                     + std::string{instanceId};
+
+    // The single elevated container in the architecture. setup.sh is short,
+    // auditable, and exits within milliseconds — the privileged process
+    // lifetime is bounded by DNS resolve + one `iptables -A` call.
+    spec.capDrop      = {"ALL"};
+    spec.capAdd       = {"NET_ADMIN"};
+    spec.securityOpt  = {"no-new-privileges:true"};
+
+    spec.env = {
+        std::string{"WAKE_PROXY_HOST="}  + std::string{wakeProxyHost},
+        std::string{"KUNOS_IP="}         + std::string{kunosIp},
+        std::string{"KUNOS_PORT="}       + std::to_string(kunosPort),
+        std::string{"WAKE_PROXY_PORT="}  + std::to_string(relayPort),
+    };
+
+    // Auto-cleanup: the init runs once and exits; we don't want a stopped
+    // shell hanging around in `docker ps -a`.
+    spec.autoRemove = true;
+
+    spec.labels = {
+        {"acc.controller.instance_id", std::string{instanceId}},
+        {"acc.controller.role",        "iptables-init"},
+    };
+    return spec;
+}
+
 // =========================================================================
 // InstanceService — implementation
 // =========================================================================

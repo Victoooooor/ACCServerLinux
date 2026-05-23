@@ -88,15 +88,6 @@ Produces `acc-server-wine:latest`, `acc-wake-proxy:latest`, and
 non-build compose subcommand, so step 4's `docker compose up -d` only
 brings up the long-lived infrastructure (controller + socket-proxy).
 
-If you don't want the **Kunos lobby-keepalive** feature (paused server
-stays listed in the in-game browser via the relay's static heartbeat),
-skip the iptables-init image — and leave `CONTROLLER_LOBBY_KEEPALIVE_ENABLED`
-unset / `false` in `docker/.env`:
-
-```bash
-docker compose --profile images build acc-server-wine-image acc-wake-proxy-image
-```
-
 ### 4. Configure and bring up the stack
 
 ```bash

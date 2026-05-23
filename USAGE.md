@@ -64,13 +64,6 @@ for when spawning instances. The `images` profile is gated out of every
 other compose subcommand, so `docker compose up -d` still only manages
 the always-on infrastructure (controller + socket-proxy).
 
-If you only need the core (no lobby-keepalive feature), skip
-`acc-iptables-init`:
-
-```bash
-docker compose --profile images build acc-server-wine-image acc-wake-proxy-image
-```
-
 **Supply-chain hardening (recommended for public deploys):** the
 keepalive overlay runs two short-lived images with extra privilege —
 the netholder (`alpine:3.21`) and `acc-iptables-init` (root + NET_ADMIN

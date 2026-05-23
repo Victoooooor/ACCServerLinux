@@ -13,6 +13,7 @@
 add_library(controller_db OBJECT
     connection.hpp connection.cpp
     migrations.hpp migrations.cpp
+    pool.hpp pool.cpp
     repositories/users_repo.hpp           repositories/users_repo.cpp
     repositories/sessions_repo.hpp        repositories/sessions_repo.cpp
     repositories/audit_repo.hpp           repositories/audit_repo.cpp

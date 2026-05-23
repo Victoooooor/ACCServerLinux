@@ -24,10 +24,12 @@
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_map>
 #include <utility>
 
 namespace fs = std::filesystem;
@@ -898,6 +900,31 @@ bool isValidInstanceIdForUrl(std::string_view id)
 }
 
 namespace {
+// Per-instance HttpClient cache. Drogon's HttpClient keeps a keep-alive
+// pool internally, so retaining one client per wake-proxy URL avoids the
+// dial/teardown cost on every UI pause/wake/start. The map is keyed by
+// instance UUID (the URL host varies only by `wake-proxy-<id>`) and is
+// guarded by a small mutex — these calls are user-driven (≤1/sec/instance
+// realistically), so a global lock is fine.
+//
+// Cleanup: an instance delete removes the row but we don't proactively
+// evict the client; the next HTTP call will fail (DNS NXDOMAIN) which is
+// already swallowed by the surrounding try/catch. Map size is bounded by
+// the maxInstances cap (default 10), so leaking entries is harmless.
+std::mutex                                                       g_wpClientMu;
+std::unordered_map<std::string, drogon::HttpClientPtr>          g_wpClientCache;
+
+drogon::HttpClientPtr getOrCreateWakeProxyClient(const std::string& instanceId)
+{
+    const std::string url = "http://wake-proxy-" + instanceId + ":9091";
+    std::lock_guard<std::mutex> lock(g_wpClientMu);
+    auto& slot = g_wpClientCache[instanceId];
+    if (!slot) {
+        slot = drogon::HttpClient::newHttpClient(url);
+    }
+    return slot;
+}
+
 // notifyWakeProxyControl drives the sidecar's /pause or /wake HTTP endpoint
 // so the wake-proxy's relay engages the keepalive heartbeat (or releases it)
 // in lockstep with controller-initiated transitions. Without this, a UI
@@ -909,6 +936,11 @@ namespace {
 // detection eventually self-heals. Token-gated server-side (see
 // udp-wake-proxy/control_http.go); we forward the per-instance CONTROL
 // token in X-Lazytainer-Token (distinct from internalToken — see N5).
+//
+// Perf P1 (2026-05-23 review): HttpClient is fetched from a per-instance
+// cache so the connection-reuse path Drogon already implements actually
+// gets to operate — previously this allocated, DNS-resolved, and dialed on
+// every call.
 drogon::Task<void> notifyWakeProxyControl(std::string instanceId,
                                           std::string token,
                                           std::string verb)
@@ -921,8 +953,7 @@ drogon::Task<void> notifyWakeProxyControl(std::string instanceId,
         co_return;
     }
     try {
-        auto client = drogon::HttpClient::newHttpClient(
-            "http://wake-proxy-" + instanceId + ":9091");
+        auto client = getOrCreateWakeProxyClient(instanceId);
         auto req = drogon::HttpRequest::newHttpRequest();
         req->setMethod(drogon::Post);
         req->setPath("/" + verb);

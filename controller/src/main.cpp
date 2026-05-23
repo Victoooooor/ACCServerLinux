@@ -26,6 +26,7 @@
 
 #include "db/connection.hpp"
 #include "db/migrations.hpp"
+#include "db/pool.hpp"
 
 #include "docker/client.hpp"
 
@@ -202,14 +203,23 @@ int main(int /*argc*/, char* /*argv*/[])
     auto dockerAdapter  = acc::api::instances::makeDockerClientAdapter(dockerClient);
     auto sidecarAdapter = acc::api::instances::makeSidecarManagerAdapter(sidecar);
 
-    // The per-request connection factory: opens a fresh sqlite handle each
-    // call. SQLite is built thread-safe, but the wrapper is not internally
-    // synchronised — a fresh handle per request is the recommended pattern
-    // (also documented in db/connection.hpp).
-    const auto dbPath = cfg.dbPath;
+    // Bounded ConnectionPool replaces the previous per-request fresh-open
+    // factory. The factory signature is unchanged — handlers still receive
+    // a std::shared_ptr<Connection>, but the deleter quietly returns the
+    // handle to the pool instead of closing it. This avoids the per-request
+    // PRAGMA pass (journal_mode + foreign_keys + synchronous) which showed
+    // up as a noticeable wall-clock floor in the 2026-05-23 perf review.
+    //
+    // Cap maxIdle to a generous bound for our deployment scale. SQLite is
+    // opened OPEN_NOMUTEX so two threads MUST NOT touch the same handle
+    // concurrently; the pool guarantees that by handing out at most one
+    // shared_ptr per acquire and only returning the handle to the idle
+    // list after the shared_ptr destructs.
+    const auto dbPath  = cfg.dbPath;
+    auto       dbPool  = acc::db::ConnectionPool::create(dbPath, /*maxIdle=*/8);
     auto connectionFactory =
-        [dbPath]() -> std::shared_ptr<acc::db::Connection> {
-            return std::make_shared<acc::db::Connection>(dbPath);
+        [dbPool]() -> std::shared_ptr<acc::db::Connection> {
+            return dbPool->acquire();
         };
 
     acc::api::instances::ServiceDeps svcDeps;

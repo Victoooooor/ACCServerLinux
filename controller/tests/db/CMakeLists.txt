@@ -8,6 +8,7 @@ add_executable(controller_db_tests
     migrations_test.cpp
     users_repo_test.cpp
     instances_repo_test.cpp
+    pool_test.cpp
 )
 
 # Expose controller/ as a compile-time macro so tests can locate the

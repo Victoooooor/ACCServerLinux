@@ -244,8 +244,6 @@ PASS 15 / FAIL 0 / SKIP 0 on a properly configured host).
 - Multi-IP Kunos coverage: `acc-iptables-init` installs one DNAT rule
   for `131.153.158.178:909`, but accServer also occasionally targets
   `144.76.81.131:909`. Enumerate the pool or use a coarser match.
-- Netholder restart loses iptables rule (netns recreated). Re-run the
-  init container on netholder restart.
 - `/api/audit` query param `user` parses as int64; frontend sends
   username string. Either: backend accepts string + JOIN, or frontend
   resolves username → id first.

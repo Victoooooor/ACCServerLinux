@@ -368,7 +368,7 @@ WebSocket `wss://accadmin.victooor.com/ws/instance/<id>/logs`. Backend at
 | Scenario | Network behaviour | Wake-proxy response |
 |---|---|---|
 | Kunos drops upstream TCP (network blip) | wake-proxy's `copyUpstreamToClient` sees EOF | accServer sees a TCP close, will re-dial → DNAT rule still in place → new connection through wake-proxy → fresh handshake with Kunos |
-| Netholder restart (`unless-stopped` brings it back) | New netns → DNAT rule is GONE | Open gap — test plan §4.5. Init container must re-run. Currently manual. |
+| Netholder restart (`unless-stopped` brings it back) | New netns → DNAT rule is GONE | **Auto-recovered.** `wiring::NetholderRecovery` polls every 15 s (default), detects netholder StartedAt changes, and re-runs `acc-iptables-init` for the affected instance. setup.sh's `iptables -C` check makes the install idempotent so spurious re-runs are no-ops. See `wiring/netholder_recovery.{hpp,cpp}`. |
 | Wake-proxy restart | KUNOS_RELAY_LISTEN re-bound; iptables rule unchanged; accServer's TCP socket drops | accServer re-dials → DNAT → fresh relay session |
 | accServer crash | Container exits | Restart policy (none on instance) → operator action via UI |
 | Multi-IP Kunos (`144.76.81.131:909`) | accServer dials a different IP not covered by our DNAT | Bypasses the relay (test plan §6.1). Heartbeat keepalive won't sustain that secondary session if Kunos uses it. Open follow-up. |

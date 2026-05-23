@@ -35,6 +35,7 @@
 #include "log/parser.hpp"
 
 #include "wiring/bootstrap.hpp"
+#include "wiring/netholder_recovery.hpp"
 #include "wiring/reconciler.hpp"
 #include "wiring/spa_fallback.hpp"
 
@@ -335,6 +336,23 @@ int main(int /*argc*/, char* /*argv*/[])
         });
     }
 
+    // ---- 5b. Netholder-restart auto-recovery ------------------------------
+    // Long-running poller that watches per-instance netholder containers
+    // for restarts and re-runs acc-iptables-init to reinstall the OUTPUT
+    // DNAT rule (the netholder's netns loses it on restart). No-op when
+    // lobby keepalive is off — see netholder_recovery.hpp for rationale.
+    std::unique_ptr<acc::wiring::NetholderRecovery> netholderRecovery;
+    {
+        acc::wiring::NetholderRecoveryDeps nrdeps;
+        nrdeps.docker                = dockerAdapter.get();
+        nrdeps.connectionFactory     = connectionFactory;
+        nrdeps.iptablesInitImage     = cfg.iptablesInitImage;
+        nrdeps.lobbyKeepaliveEnabled = cfg.lobbyKeepaliveEnabled;
+        netholderRecovery =
+            std::make_unique<acc::wiring::NetholderRecovery>(std::move(nrdeps));
+        netholderRecovery->start();
+    }
+
     // ---- 6. Signals + run ------------------------------------------------
     installSignalHandlers();
 
@@ -346,9 +364,13 @@ int main(int /*argc*/, char* /*argv*/[])
 
     // ---- 7. Shutdown -----------------------------------------------------
     //
+    // Signal the netholder-recovery loop to exit at its next tick boundary.
     // The LogTailer destructor cancels every running tail; we don't have
     // to do that manually. The sqlite handles close as their shared_ptrs
     // drop. The Docker client cleans up its drogon::HttpClient on dtor.
+    if (netholderRecovery) {
+        netholderRecovery->stop();
+    }
     LOG_INFO << "controller stopped cleanly";
     return EXIT_SUCCESS;
 }

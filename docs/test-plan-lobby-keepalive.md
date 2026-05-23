@@ -232,11 +232,16 @@ bash scripts/smoke-test.sh
 1. **Multi-IP Kunos.** accServer additionally targets `144.76.81.131:909`.
    Current DNAT rule only matches `131.153.158.178`. Fix: enumerate the
    pool, install one rule per IP (or use a coarser match).
-2. **Netholder restart loses iptables rule.** Restart policy brings
-   netholder back, but the netns is fresh and the rule is gone. Re-run
-   the init container as part of restart handling.
 
 ### Resolved
+
+* **~~Netholder restart loses iptables rule~~** (fixed by
+  `wiring::NetholderRecovery`). Long-running poller in the controller
+  detects netholder StartedAt changes every 15 s (default) and
+  re-runs `acc-iptables-init` for the affected instance. setup.sh's
+  `iptables -C` check makes the install idempotent. Unit tests in
+  `tests/wiring/netholder_recovery_test.cpp`.
+
 
 * **~~Controller-initiated pause~~** (fixed in commit `023bd14`). The
   controller's `pause()` / `wake()` now POST to the wake-proxy's

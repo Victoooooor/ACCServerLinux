@@ -134,6 +134,7 @@ add_library(controller_core STATIC
     src/wiring/bootstrap.cpp
     src/wiring/spa_fallback.cpp
     src/wiring/reconciler.cpp
+    src/wiring/netholder_recovery.cpp
 )
 target_include_directories(controller_core PUBLIC src)
 target_link_libraries(controller_core

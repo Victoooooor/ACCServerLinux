@@ -93,6 +93,48 @@ func TestNATBrowserPingEchoedLocallyNotForwarded(t *testing.T) {
 	}
 }
 
+// LAN/own-network ACC clients send a 7-byte probe with byte 4 = 0x01
+// instead of the 0x00 that external clients send (captured 2026-05-23 at
+// /tmp/accrecon/wake5.pcap during operator's own server-browser search).
+// The classifier must treat both as pings — otherwise a paused server
+// hosted on the operator's own LAN wakes from every search refresh.
+func TestNATBrowserPingFlagByteVariantsAllFiltered(t *testing.T) {
+	up := startEcho(t)
+	inboundCalled := 0
+	n := NewUDPNAT("127.0.0.1:0", up.String(), func() { inboundCalled++ }, 5*time.Second)
+	if err := n.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+
+	_, portStr, _ := net.SplitHostPort(n.LocalAddr())
+	portNum, _ := net.LookupPort("udp", portStr)
+	portLo := byte(portNum & 0xff)
+	portHi := byte((portNum >> 8) & 0xff)
+
+	for _, flag := range []byte{0x00, 0x01, 0x7f, 0xff} {
+		probe := []byte{0x17, 0xa8, 0xa3, 0x5f, flag, portLo, portHi}
+		c, _ := net.Dial("udp", n.LocalAddr())
+		_ = c.SetReadDeadline(time.Now().Add(time.Second))
+		c.Write(probe)
+		rx := make([]byte, 32)
+		k, err := c.Read(rx)
+		if err != nil || string(rx[:k]) != string(probe) {
+			c.Close()
+			t.Fatalf("flag=0x%02x: echo mismatch (err=%v)", flag, err)
+		}
+		c.Close()
+	}
+	// 100 ms is plenty for any spurious upstream/forward path to log.
+	time.Sleep(100 * time.Millisecond)
+	if got := n.FlowCount(); got != 0 {
+		t.Fatalf("probes must not create flows; got %d", got)
+	}
+	if inboundCalled != 0 {
+		t.Fatalf("probes must not trigger OnInbound; got %d calls", inboundCalled)
+	}
+}
+
 // A real (non-probe) UDP datagram must still wake + forward.
 func TestNATNonProbeStillWakesAndForwards(t *testing.T) {
 	up := startEcho(t)

@@ -79,20 +79,36 @@ func NewUDPNAT(listenSpec, upstream string, onInbound func(), idle time.Duration
 // isBrowserPingProbe reports whether `pkt` is the ACC server-browser latency
 // probe — a stateless 7-byte UDP datagram of the form
 //
-//	0x17 <3-byte nonce> 0x00 <serverUdpPort u16 LE>
+//	0x17 <3-byte nonce> <flag-byte> <serverUdpPort u16 LE>
 //
-// The trailing 2 bytes encode the destination server's UDP listen port (so
-// `9231` → `0f 24`, `9235` → `13 24`). The server's correct reply is to echo
-// the exact 7 bytes back to the source. Confirmed empirically across multiple
-// instances and time — see docs/wake-proxy-protocol.md.
+// Recon notes (updated 2026-05-23):
+//   - The trailing 2 bytes encode the destination server's UDP listen port
+//     (so `9231` → `0f 24`, `9235` → `13 24`). Empirically stable across
+//     every probe captured.
+//   - Byte 0 is always `0x17`.
+//   - Bytes 1-3 are a per-client nonce.
+//   - Byte 4 was originally documented as `0x00`, based on captures from
+//     external worldwide clients. A LAN/own-network ACC client (observed
+//     2026-05-23 at /tmp/accrecon/wake5.pcap) sends the SAME 7-byte probe
+//     with byte 4 = `0x01`. Both forms are pings — the previous strict
+//     `pkt[4] == 0x00` check forwarded LAN probes to the upstream and
+//     woke paused servers from the operator's own server-browser. We now
+//     accept any flag byte at position 4 (only 0x00 / 0x01 have been
+//     observed in the wild, but the field is a u8 — accept the full range
+//     rather than maintain an allow-list that the next ACC patch might
+//     extend without notice).
+//
+// Server's correct reply is to echo the exact 7 bytes back to the source.
 //
 // Treating these probes as "not real activity" is what makes wake-on-idle
 // viable for a lobby-listed server: hundreds of clients refreshing the
-// browser would otherwise keep the idle timer permanently reset.
+// browser would otherwise keep the idle timer permanently reset. The
+// remaining anchors (length == 7, byte 0 == 0x17, bytes 5-6 == listenPort)
+// are tight enough to distinguish a probe from any plausible 7-byte
+// gameplay datagram — ACC gameplay UDP payloads are much larger.
 func isBrowserPingProbe(pkt []byte, listenPort uint16) bool {
 	return len(pkt) == 7 &&
 		pkt[0] == 0x17 &&
-		pkt[4] == 0x00 &&
 		binary.LittleEndian.Uint16(pkt[5:7]) == listenPort
 }
 

@@ -1,8 +1,11 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND MIT
+// SPDX-FileCopyrightText: 2026 Victor Zhang
+// SPDX-FileCopyrightText: 2019 assetto-corsa-web (accweb contributors)
 //
 // ACC dedicated server JSON config models.
 //
 // Ported from accweb's `internal/pkg/instance/config.go` (commit c4e4f37).
+// accweb is MIT; full permission notice in /NOTICE.
 // Each struct here mirrors one of the seven JSON files that accServer.exe
 // reads from its `cfg/` directory:
 //

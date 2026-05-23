@@ -1,4 +1,9 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND MIT
+// SPDX-FileCopyrightText: 2026 Victor Zhang
+// SPDX-FileCopyrightText: 2019 assetto-corsa-web (accweb contributors)
+//
+// File naming + UTF-16LE write behaviour follow accweb's config-write
+// pipeline (MIT). Full permission text in /NOTICE.
 
 #include "instance/config_io.hpp"
 

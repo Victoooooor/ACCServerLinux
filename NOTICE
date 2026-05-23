@@ -23,22 +23,73 @@ requirement, not an additional restriction on the license.
 External code we reused (with their respective licenses preserved
 unchanged):
 
-  - accweb (github.com/assetto-corsa-web/accweb) — Go ACC server
-    manager; we ported the log-parser regex set, the encoding helpers,
-    and the ACC config struct shapes. Original is MIT-licensed.
+================================================================================
+accweb (github.com/assetto-corsa-web/accweb) — MIT-licensed
+================================================================================
 
-  - Tecnativa docker-socket-proxy — Apache 2.0; used as an
-    unmodified container image at the network boundary.
+Portions of the ACCServerLinux codebase are derived from accweb, a Go
+ACC-server manager. Specifically:
+
+  - controller/src/log/parser.{hpp,cpp}  — log-line regex matchers ported
+    from accweb's internal/pkg/server_manager/events/logparser/logparser.go.
+  - controller/src/log/events.hpp        — typed event JSON shapes mirror
+    accweb's internal/pkg/event/ types.
+  - controller/src/instance/config.{hpp,cpp}      — ACC config struct
+    shapes follow accweb's internal/pkg/instance/config.go.
+  - controller/src/instance/config_io.{hpp,cpp}   — config file naming
+    (settings.json etc.) and UTF-16LE encoding behaviour mirror accweb's
+    config-write path.
+
+Per accweb's MIT license, the following notice is preserved verbatim:
+
+    MIT License
+
+    Copyright (c) 2019 assetto-corsa-web (github.com/assetto-corsa-web)
+
+    Permission is hereby granted, free of charge, to any person obtaining a
+    copy of this software and associated documentation files (the
+    "Software"), to deal in the Software without restriction, including
+    without limitation the rights to use, copy, modify, merge, publish,
+    distribute, sublicense, and/or sell copies of the Software, and to
+    permit persons to whom the Software is furnished to do so, subject to
+    the following conditions:
+
+    The above copyright notice and this permission notice shall be included
+    in all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+    OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+    MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+    IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+    CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+    TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+    SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+Note on the original copyright line: accweb's LICENSE file as published
+on GitHub leaves the holder field blank after "Copyright (c) 2019 ". The
+above notice fills in the organisation name (assetto-corsa-web) as the
+de-facto holder identified by the repository owner. Per-file SPDX
+headers in the derived files cite accweb explicitly.
+
+================================================================================
+Other third-party components
+================================================================================
+
+  - Tecnativa docker-socket-proxy — Apache 2.0; used as an unmodified
+    container image at the network boundary. No source redistribution.
 
   - lazytainer (github.com/vmorganp/lazytainer) — the original
     wake-on-packet pattern. We did NOT keep any of its source — the
     udp-wake-proxy was rewritten from scratch in Go (see
     docs/design-instance-bridge-wake-proxy.md). Listed here for
-    intellectual-attribution completeness.
+    intellectual-attribution completeness; no license obligation
+    applies since no code was copied.
 
   - Drogon (github.com/drogonframework/drogon) — MIT; vendored at
     configure time, not redistributed in source form.
 
   - shadcn/ui — MIT; copy-paste components live in web/src/components/ui/.
+    The shadcn MIT permission notice applies to those files.
 
-See the per-component READMEs for additional citation detail.
+See the per-component READMEs and per-file SPDX headers for additional
+citation detail.

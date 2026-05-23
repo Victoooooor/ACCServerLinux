@@ -1,4 +1,9 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND MIT
+// SPDX-FileCopyrightText: 2026 Victor Zhang
+// SPDX-FileCopyrightText: 2019 assetto-corsa-web (accweb contributors)
+//
+// Regex matchers + ordering ported from accweb's logparser.go (MIT).
+// See parser.hpp + /NOTICE for the accweb permission-notice text.
 #include "log/parser.hpp"
 
 #include <algorithm>

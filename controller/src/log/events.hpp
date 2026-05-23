@@ -1,4 +1,10 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND MIT
+// SPDX-FileCopyrightText: 2026 Victor Zhang
+// SPDX-FileCopyrightText: 2019 assetto-corsa-web (accweb contributors)
+//
+// Event JSON shapes derived from accweb's internal/pkg/event/ types
+// (MIT) so JSON consumers downstream of either project see the same
+// `.type` discriminator. See /NOTICE for accweb's full permission text.
 //
 // Parsed events emitted by the ACC dedicated-server log parser.
 //

@@ -1,9 +1,13 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND MIT
+// SPDX-FileCopyrightText: 2026 Victor Zhang
+// SPDX-FileCopyrightText: 2019 assetto-corsa-web (accweb contributors)
 //
 // Streaming parser for ACC dedicated-server log lines.
 //
 // Origin: ported from accweb's Go log parser
-// (internal/pkg/server_manager/events/logparser/logparser.go).
+// (internal/pkg/server_manager/events/logparser/logparser.go) — accweb is
+// MIT-licensed; the full permission notice rides along in /NOTICE. This
+// file is jointly Apache-2.0 (new code) and MIT (the derived regex set).
 //
 // Threading: Parser is *immutable after construction* — all regex objects are
 // built in the constructor and never mutated again. Multiple threads may call

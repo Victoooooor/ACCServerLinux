@@ -73,22 +73,7 @@ steamcmd \
   +quit
 ```
 
-### 3. Build the per-instance images
-
-One command builds all three (game container, wake-proxy sidecar,
-iptables-init helper) via the compose `images` profile:
-
-```bash
-cd docker
-docker compose --profile images build
-```
-
-Produces `acc-server-wine:latest`, `acc-wake-proxy:latest`, and
-`acc-iptables-init:latest`. The `images` profile is gated out of every
-non-build compose subcommand, so step 4's `docker compose up -d` only
-brings up the long-lived infrastructure (controller + socket-proxy).
-
-### 4. Configure and bring up the stack
+### 3. Configure
 
 ```bash
 cd docker
@@ -99,10 +84,23 @@ $EDITOR .env       # set CONTROLLER_FIRST_ADMIN_PASSWORD,
 
 sudo mkdir -p "$(grep '^ACC_CFG_HOST_PATH=' .env | cut -d= -f2)"
 sudo chown 1000:1000 "$(grep '^ACC_CFG_HOST_PATH=' .env | cut -d= -f2)"
+```
 
-docker compose up -d --build
+### 4. Build everything and bring it up
+
+```bash
+docker compose --profile images build      # builds acc-server-wine,
+                                           # acc-wake-proxy,
+                                           # acc-iptables-init,
+                                           # accservercontroller
+docker compose up -d --build              # starts controller + socket-proxy
 docker compose logs -f controller
 ```
+
+The `images` profile is gated out of every non-build compose
+subcommand, so `up -d` only manages the always-on infrastructure. The
+controller spawns per-instance containers (game + wake-proxy + optional
+netholder/iptables-init) from those images at runtime.
 
 Visit `http://localhost:8080` and log in as `admin` with the password
 you set in `.env`. The dashboard is empty until you create your first

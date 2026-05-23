@@ -7,6 +7,9 @@ Need a deeper dive? See [`README.md`](README.md) (full features),
 [`docker/README.md`](docker/README.md) (ops cookbook), and
 [`docs/architecture.md`](docs/architecture.md).
 
+The flow: configure once, then a single command builds every image and
+brings the stack up.
+
 ---
 
 ## 0. Prerequisites
@@ -48,41 +51,7 @@ to wipe + redownload. Steam Guard prompts in-terminal.
 
 ---
 
-## 2. Build the per-instance images
-
-One command builds all three (game container, wake-proxy sidecar,
-iptables-init helper) via the compose `images` profile:
-
-```bash
-cd docker
-docker compose --profile images build
-```
-
-This produces `acc-server-wine:latest`, `acc-wake-proxy:latest`, and
-`acc-iptables-init:latest` — the three image tags the controller looks
-for when spawning instances. The `images` profile is gated out of every
-other compose subcommand, so `docker compose up -d` still only manages
-the always-on infrastructure (controller + socket-proxy).
-
-**Supply-chain hardening (recommended for public deploys):** the
-keepalive overlay runs two short-lived images with extra privilege —
-the netholder (`alpine:3.21`) and `acc-iptables-init` (root + NET_ADMIN
-in a shared netns). A typo in the image name or a compromised registry
-would slot a malicious image into that privileged slot. Pin both by
-SHA-256 digest in `docker/.env` once you have the values you trust:
-
-```bash
-docker pull alpine:3.21 && docker inspect --format='{{index .RepoDigests 0}}' alpine:3.21
-docker images --digests acc-iptables-init   # local build digest
-
-# Then in docker/.env, e.g.:
-#   CONTROLLER_NETHOLDER_IMAGE=alpine@sha256:<the digest>
-#   CONTROLLER_IPTABLES_INIT_IMAGE=acc-iptables-init@sha256:<the digest>
-```
-
----
-
-## 3. Configure `.env`
+## 2. Configure
 
 ```bash
 cd docker
@@ -99,6 +68,13 @@ ACC_BINARY_HOST_PATH=/absolute/path/to/ACCServerLinux/server/server
 ACC_CFG_HOST_PATH=/srv/acc/cfg
 ```
 
+To enable the Kunos lobby-keepalive feature (paused servers stay
+listed in the in-game browser), also set:
+
+```
+CONTROLLER_LOBBY_KEEPALIVE_ENABLED=true
+```
+
 Then make the cfg dir writable by uid 1000:
 
 ```bash
@@ -106,39 +82,26 @@ sudo mkdir -p /srv/acc/cfg
 sudo chown 1000:1000 /srv/acc/cfg
 ```
 
-To enable lobby keepalive (optional), set:
-
-```
-CONTROLLER_LOBBY_KEEPALIVE_ENABLED=true
-```
-
 ---
 
-## 4. Set `userland-proxy: false` (recommended)
+## 3. Build everything and bring it up
 
-Kernel DNAT instead of the userspace docker-proxy hop. Drops UDP latency
-to ≈ host-net.
+From `docker/`:
 
 ```bash
-sudo cp docker/daemon.json.example /etc/docker/daemon.json
-sudo systemctl restart docker
+docker compose --profile images build      # acc-server-wine, acc-wake-proxy, acc-iptables-init, controller
+docker compose up -d --build              # start controller + socket-proxy
+docker compose logs -f controller          # Ctrl-C to detach
 ```
+
+Stack is now running on `127.0.0.1:<CONTROLLER_HTTP_PORT>` (loopback
+only by design). The `images` profile is gated out of every non-build
+subcommand, so step 2's `up -d` only manages the always-on
+infrastructure.
 
 ---
 
-## 5. Bring it up
-
-```bash
-cd docker
-docker compose up -d --build
-docker compose logs -f controller       # Ctrl-C to detach
-```
-
-Stack is now running on `127.0.0.1:8080` (loopback only by design).
-
----
-
-## 6. Stand up a TLS reverse proxy
+## 4. Stand up a TLS reverse proxy
 
 Required — sessions use `Secure; SameSite=Strict` cookies. Pick one:
 
@@ -160,20 +123,19 @@ for the snippet.
 
 ---
 
-## 7. Log in + spawn your first instance
+## 5. Log in + spawn your first instance
 
-Open `https://acc.example.com` (or whatever you set), log in as `admin`
-with the password from `.env`. Dashboard → **New Instance** → fill in
-the 8 ACC config tabs → **Create**. The controller spawns the game
-container + wake-proxy sidecar; status flips to `running` within a few
-seconds.
+Open `https://acc.example.com`, log in as `admin` with the password
+from `.env`. Dashboard → **New Instance** → fill in the 8 ACC config
+tabs → **Create**. The controller spawns the game container +
+wake-proxy sidecar; status flips to `running` within a few seconds.
 
 Drivers connect via **Direct Connect** in ACC's Multiplayer menu, using
 `acc.example.com:<udpPort>` (the UI shows the port for each instance).
 
 ---
 
-## 8. Verify end-to-end
+## 6. Verify end-to-end
 
 ```bash
 bash scripts/smoke-test.sh
@@ -182,6 +144,41 @@ bash scripts/smoke-test.sh
 
 Exercises stack-up → login → create → start → pause → wake → stop → delete.
 Uses its own admin password and tears the stack down on success.
+
+---
+
+## Optional perf — kernel-DNAT publish
+
+Touches **host-wide** Docker daemon config; affects every container the
+host runs, not just this stack. Skip unless you're hosting many players
+and the ~12 µs userspace docker-proxy hop matters. See
+`docs/design-instance-bridge-wake-proxy.md §3` for measurements.
+
+```bash
+sudo cp docker/daemon.json.example /etc/docker/daemon.json
+sudo systemctl restart docker
+```
+
+---
+
+## Optional — supply-chain hardening
+
+The keepalive overlay runs two short-lived images with extra privilege:
+the netholder (`alpine:3.21`) and `acc-iptables-init` (root + NET_ADMIN
+in a shared netns). For public deploys, pin both by SHA-256 digest in
+`docker/.env`:
+
+```bash
+docker pull alpine:3.21 && docker inspect --format='{{index .RepoDigests 0}}' alpine:3.21
+docker images --digests acc-iptables-init   # local build digest
+```
+
+Then in `docker/.env`:
+
+```
+CONTROLLER_NETHOLDER_IMAGE=alpine@sha256:<the digest>
+CONTROLLER_IPTABLES_INIT_IMAGE=acc-iptables-init@sha256:<the digest>
+```
 
 ---
 
@@ -196,6 +193,16 @@ docker compose build controller && docker compose up -d controller
 
 The socket-proxy, running instances, and wake-proxy sidecars are
 untouched.
+
+### Update per-instance images after editing them
+
+```bash
+cd docker
+docker compose --profile images build
+```
+
+Existing instance containers continue with the old image; recreate
+them via the UI to pick up the new build.
 
 ### Update the ACC binary
 
@@ -226,11 +233,10 @@ docker ps -aq --filter label=acc.controller.instance_id | xargs -r docker rm -f
 | Symptom | Fix |
 |---|---|
 | `docker compose: command not found` | Install Compose v2 plugin (see §0). |
-| `No such image: acc-server-wine:latest` | Run §2 (build the image + retag). |
-| `No such image: acc-wake-proxy:latest` | Same — `udp-wake-proxy` step. |
+| `No such image: acc-server-wine:latest` or `acc-wake-proxy:latest` | Run §3 image build: `cd docker && docker compose --profile images build`. |
 | `bind source path does not exist` | `ACC_BINARY_HOST_PATH` / `ACC_CFG_HOST_PATH` must be **absolute** and exist. |
 | `Permission denied` on cfg/<uuid> | `sudo chown 1000:1000 "$ACC_CFG_HOST_PATH"`. |
 | Login form rejects valid password | Likely cookie/HTTPS — confirm reverse proxy is in front and `CONTROLLER_SECURE_COOKIE=true`. For HTTP localhost testing set `false`. |
-| Server not listed in in-game lobby | Either no port-forward at the router, or paused-instance heartbeat isn't running (enable §3 `CONTROLLER_LOBBY_KEEPALIVE_ENABLED=true` + §2 acc-iptables-init build). |
+| Server not listed in in-game lobby | Either no port-forward at the router, or `CONTROLLER_LOBBY_KEEPALIVE_ENABLED=true` not set in §2. |
 
 More detail in [`README.md`](README.md#troubleshooting).

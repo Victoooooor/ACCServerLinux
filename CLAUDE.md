@@ -2,8 +2,10 @@
 
 Self-hosted Assetto Corsa Competizione (ACC) dedicated-server stack on
 Linux. C++ controller spawns per-instance ACC containers (Wine +
-accServer.exe) via the Docker Engine API, each paired with a
-`lazytainer` sidecar for wake-on-packet sleep. React SPA for management.
+accServer.exe) via the Docker Engine API, each paired with an
+`acc-wake-proxy` UDP-NAT sidecar (Go) for wake-on-packet sleep. The
+original lazytainer-based wake-on-packet design has been retired; see
+`docs/design-instance-bridge-wake-proxy.md`. React SPA for management.
 
 ## Core constraint that drives every decision
 
@@ -32,14 +34,20 @@ ACCServerLinux/
 The **controller** (always-on, in one container) talks to the **Docker
 Engine API via a Tecnativa socket-proxy** with a verb allowlist. To
 create an ACC instance it: allocates a port pair, writes 7 JSON config
-files to `$ACC_CFG_HOST_PATH/<uuid>/`, calls `containers/create` for an
-`acc-server-wine:latest` container with that path bind-mounted RW, then
-calls `containers/create` for a paired `lazytainer` sidecar with
-labels pointing at the instance. The sidecar pauses the ACC container
-when idle and unpauses on the next inbound UDP packet. Per-instance
-containers use `--network=host` so game UDP traffic skips NAT. The full
-architecture (with topology diagram, lifecycle flows, SQL schema) is in
-`docs/architecture.md`.
+files to `$ACC_CFG_HOST_PATH/<uuid>/`, calls `containers/create` for the
+`acc-wake-proxy` sidecar on the `acc-instances` bridge (sidecar owns
+the published host port), then calls `containers/create` for an
+`acc-server-wine:latest` instance container on the same bridge with the
+cfg dir bind-mounted RW. The sidecar pauses the ACC container when idle
+(via a token-gated `/api/internal/instances/<id>/pause` callback to the
+controller) and unpauses on the next inbound non-probe UDP packet. The
+lobby-keepalive feature (opt-in via `CONTROLLER_LOBBY_KEEPALIVE_ENABLED`)
+adds a per-instance `netholder-<id>` pause container + a one-shot
+`acc-iptables-init` container that installs an OUTPUT DNAT rule
+redirecting Kunos lobby TCP into the wake-proxy, so paused instances
+stay listed in the in-game lobby. The full architecture (topology
+diagram, lifecycle flows, SQL schema) is in `docs/architecture.md`; the
+full byte-level protocol map is in `docs/server-roundtrips.md`.
 
 ## Controller code map (`controller/src/`)
 
@@ -56,7 +64,7 @@ live in mirrored subdirs under `controller/tests/`.
 | `db/` | `controller_db` | sqlite3 Connection + Statement (move-only RAII), Migrator, repositories (users, sessions, audit, login_attempts, instances) |
 | `docker/` | `controller_docker` | Docker Engine API v1.43 client (drogon::Task coroutines), typed DTOs, LogStreamParser for multiplexed log frames |
 | `instance/` | `controller_instance` | 7 ACC JSON config structs (settings/configuration/event/eventRules/entrylist/assistRules/bop), JSON (de)serializers, atomic write+read of cfg dir |
-| `lazytainer/` | `controller_lazytainer` | SidecarManager — spawns lazytainer container with labels per instance |
+| `lazytainer/` | `controller_lazytainer` | SidecarManager — spawns the `acc-wake-proxy` container per instance (directory name is historical; image is `acc-wake-proxy`, not lazytainer, since the de-host-net redesign) |
 | `log/` | `controller_log` | 20 std::regex matchers ported from accweb's logparser.go; emits typed LogEvent variant |
 | `ws/` | `controller_ws` | InstanceEventBus (per-instance pubsub with 1000-event ring buffer), BusRegistry, LogTailer coroutine, WebSocketController at /ws/instance/{id}/logs |
 | `wiring/` | linked into `controller_core` directly | bootstrap helpers (parseLogLevel, seedFirstAdminIfNeeded, ensureDbParentDir, SPA fallback handler) |
@@ -156,8 +164,9 @@ bash scripts/smoke-test.sh                   # expect 15/15 PASS
 ### Docker
 
 - `docker/compose.yml` runs **only the always-on infrastructure**
-  (controller + socket-proxy). ACC instance containers and lazytainer
-  sidecars are spawned dynamically by the controller via Docker API,
+  (controller + socket-proxy). ACC instance containers, wake-proxy
+  sidecars, and (under keepalive) the netholder + iptables-init
+  containers are spawned dynamically by the controller via Docker API,
   NOT in compose.
 - **Same-path bind mounts** for `$ACC_BINARY_HOST_PATH` and
   `$ACC_CFG_HOST_PATH`: `host_path:host_path` (not `host:container`).
@@ -188,12 +197,12 @@ Things that have bitten us already — don't re-discover.
    `controller/` and `web/`.
 5. **Same-path bind mounts** (`$X:$X`) are mandatory for any path the
    controller will hand to the Docker daemon in a bind spec.
-6. **The `lazytainer` GHCR image has no `:main` tag.** Pull
-   `:latest`, retag locally as `:main`. (Code default needs updating
-   to `latest` long-term.)
-7. **`acc-server-wine` image needs `:latest` tag** for the controller
-   default to find it. After `docker build -t acc-server-wine:dev`, also
-   `docker tag acc-server-wine:dev acc-server-wine:latest`.
+6. **`acc-server-wine` and `acc-wake-proxy` images each need a
+   `:latest` tag** for the controller defaults to find them. After
+   `docker build -t acc-server-wine:dev acc-server-wine/`, also
+   `docker tag acc-server-wine:dev acc-server-wine:latest`. Same for
+   `acc-wake-proxy:dev → acc-wake-proxy:latest`. Lobby-keepalive
+   additionally needs `acc-iptables-init:latest`.
 8. **`step()` in `scripts/smoke-test.sh` runs the callee in a `$()`
    subshell** — variable assignments don't propagate to parent. Pull
    IDs from response files in parent scope.
@@ -232,8 +241,11 @@ PASS 15 / FAIL 0 / SKIP 0 on a properly configured host).
   (`CONTROLLER_ACC_IMAGE`), wired through `ControllerConfig` →
   `InstanceService::Dependencies::accImage`. Currently hardcoded
   `acc-server-wine:latest`.
-- `lazytainer` image tag in `SidecarManager` constructor default
-  should be `:latest` (`:main` doesn't exist on GHCR upstream).
+- Multi-IP Kunos coverage: `acc-iptables-init` installs one DNAT rule
+  for `131.153.158.178:909`, but accServer also occasionally targets
+  `144.76.81.131:909`. Enumerate the pool or use a coarser match.
+- Netholder restart loses iptables rule (netns recreated). Re-run the
+  init container on netholder restart.
 - `/api/audit` query param `user` parses as int64; frontend sends
   username string. Either: backend accepts string + JOIN, or frontend
   resolves username → id first.

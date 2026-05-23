@@ -1,10 +1,13 @@
 # Design — De-host-net the ACC instances: bridge + UDP wake-proxy sidecar
 
 **Date:** 2026-05-22
-**Status:** proposed (design approved in discussion; pending spec review → implementation)
-**Supersedes:** the C1 host-firewall remediation merged in `b1cf3c2`
-(`scripts/harden-host.sh` iptables uid-rule) and reverses `architecture.md`
-locked decision #2 (`--network=host` for instances).
+**Status:** **implemented** (merged via PR #1 `1975022` Feat/bridged instances
+wake-proxy, plus follow-on `55e4d56` / `ca1234c` / `ee76da1` / `6ebcd39` /
+`5941d69` / `f64538f` / `023bd14` for the Kunos lobby-keepalive overlay).
+**Supersedes:** the C1 host-firewall remediation that had been merged in
+`b1cf3c2` (`scripts/harden-host.sh` iptables uid-rule, since deleted) and
+reverses `architecture.md` locked decision #2 (`--network=host` for
+instances).
 
 ---
 

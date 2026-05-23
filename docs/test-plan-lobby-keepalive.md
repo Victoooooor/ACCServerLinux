@@ -20,7 +20,6 @@ sends traffic, at which point it wakes within seconds.
 * WS log streaming. Covered by separate plan.
 * Reconciler behaviour. Unchanged.
 * Multi-IP Kunos coverage (known gap; filed as follow-up).
-* Controller-initiated `/pause` engaging keepalive (known gap).
 
 ## Environment requirements
 
@@ -233,12 +232,19 @@ bash scripts/smoke-test.sh
 1. **Multi-IP Kunos.** accServer additionally targets `144.76.81.131:909`.
    Current DNAT rule only matches `131.153.158.178`. Fix: enumerate the
    pool, install one rule per IP (or use a coarser match).
-2. **Controller-initiated pause.** A `/pause` from the UI does NOT trigger
-   `relay.Pause()`; only the wake-proxy's autonomous idle does. Manual
-   pause silently goes silent; Kunos drops the listing on its own timer.
-3. **Netholder restart loses iptables rule.** Restart policy brings
+2. **Netholder restart loses iptables rule.** Restart policy brings
    netholder back, but the netns is fresh and the rule is gone. Re-run
    the init container as part of restart handling.
+
+### Resolved
+
+* **~~Controller-initiated pause~~** (fixed in commit `023bd14`). The
+  controller's `pause()` / `wake()` now POST to the wake-proxy's
+  token-gated control-http endpoint at `:9091`, which calls
+  `Control.ForcePause()` / `ForceWake()` → `relay.Pause()` /
+  `relay.Wake()`. UI-initiated pauses now engage the heartbeat
+  keepalive identically to the wake-proxy's autonomous idle path. See
+  [`server-roundtrips.md §D.6`](server-roundtrips.md).
 
 ## 7. Pass criteria (ship gate)
 

@@ -51,24 +51,48 @@ src/
   main.tsx           # entry: QueryClientProvider + BrowserRouter
   App.tsx            # route table
   layouts/
-    AppLayout.tsx    # sidebar + topbar shell, <Outlet/>
+    AppLayout.tsx    # sidebar + topbar shell, role-aware nav, <Outlet/>
   pages/
-    DashboardPage.tsx
     LoginPage.tsx
+    DashboardPage.tsx        # instance list + status
+    CreateInstancePage.tsx   # 8-tab RHF+zod ACC config form
+    InstanceDetailPage.tsx   # detail + live WS log stream
+    UsersPage.tsx            # admin user mgmt
+    AuditLogPage.tsx         # admin audit history
     NotFoundPage.tsx
   components/
-    ui/              # shadcn components (button, card, input, label,
-                     #   dropdown-menu, dialog, sonner, skeleton)
+    RequireAuth.tsx          # auth-guard wrapper
+    RequireRole.tsx          # role-guard wrapper
+    StatusBadge.tsx          # paused/running pill
+    ConfirmDialog.tsx        # destructive-action confirmation
+    InstanceConfigForm.tsx   # the 8-tab ACC config form
+    instanceConfigDefaults.ts # extracted defaults (HMR-safe)
+    ui/                      # shadcn components (button, card, input,
+                             #   label, dropdown-menu, dialog, sonner,
+                             #   skeleton, tabs, badge, …)
+  hooks/
+    useAuthBootstrap.ts      # initial /api/auth/me hydration
+    useInstanceLogs.ts       # WS w/ backoff reconnect
   stores/
-    authStore.ts     # zustand: { user, setUser, clear }
-  api/
-    client.ts        # typed fetch wrapper, base URL /api
+    authStore.ts             # zustand: user, isLoading, ROLE_RANK, roleAtLeast
+  api/                       # fetch wrappers per domain
+    client.ts                # typed fetch wrapper, base URL /api
+    auth.ts
+    instances.ts
+    audit.ts
+  schemas/                   # zod schemas mirroring backend ACC structs
+                             #   (settings, configuration, event,
+                             #   eventRules, entrylist, assistRules, bop;
+                             #   instance.ts combines all 7)
+  types/                     # inferred TS types from zod schemas
+  data/                      # TRACKS, CAR_GROUPS, FORMATION_LAP_TYPES
   lib/
-    utils.ts         # cn() helper from shadcn
-  types/             # shared TS types (placeholder)
-  schemas/           # zod schemas (placeholder)
-  data/              # static lookup tables (placeholder)
+    utils.ts                 # cn() helper from shadcn
+    format.ts                # format helpers
 ```
+
+Bundle: ~588 KB JS / ~177 KB gzipped. Code-splitting into route chunks
+is a known follow-up.
 
 ## Path alias
 

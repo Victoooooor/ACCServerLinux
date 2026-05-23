@@ -5,6 +5,9 @@ Web UI + REST/WS API spawns ACC server instances on demand, each in its
 own Docker container, with per-instance wake-on-packet sleep to keep idle
 cost low.
 
+**Just want to deploy?** See [`USAGE.md`](USAGE.md) — the shortest path
+from a fresh host to a running server.
+
 ```
 Browser ─► controller (C++ Drogon, port 8080)
               │
@@ -76,6 +79,17 @@ steamcmd \
 cd udp-wake-proxy
 docker build -t acc-wake-proxy:dev . && docker tag acc-wake-proxy:dev acc-wake-proxy:latest
 cd ..
+```
+
+Optional — only if you want the **Kunos lobby-keepalive** feature (a
+paused server stays listed in the in-game browser by replaying ACC's
+static lobby heartbeat from the sidecar):
+
+```bash
+cd acc-iptables-init
+docker build -t acc-iptables-init:latest .
+cd ..
+# Then set CONTROLLER_LOBBY_KEEPALIVE_ENABLED=true in docker/.env.
 ```
 
 ### 4. Configure and bring up the stack
@@ -260,13 +274,22 @@ greenfield design decisions:
 
 ## Per-component docs
 
+- [`USAGE.md`](USAGE.md) — shortest build + deploy path
 - [`controller/README.md`](controller/README.md) — C++ build, layout,
   conventions
 - [`web/README.md`](web/README.md) — SPA dev/build, page inventory
 - [`acc-server-wine/README.md`](acc-server-wine/README.md) — instance
   image, Wine version, env, troubleshooting
+- [`udp-wake-proxy/README.md`](udp-wake-proxy/README.md) — Go sidecar:
+  UDP NAT + TCP forward + Kunos lobby relay + control HTTP
+- [`acc-iptables-init/README.md`](acc-iptables-init/README.md) —
+  one-shot CAP_NET_ADMIN init for the netholder netns (lobby keepalive)
 - [`docker/README.md`](docker/README.md) — compose stack, security
   notes, operations cookbook
+- [`docs/architecture.md`](docs/architecture.md) — full topology +
+  lifecycle + SQL schema
+- [`docs/server-roundtrips.md`](docs/server-roundtrips.md) —
+  byte-level reference for every protocol the stack participates in
 
 ## Troubleshooting
 

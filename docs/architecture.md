@@ -207,7 +207,7 @@ When both signals say "idle for >30 min", auto-pause container.
 
 Wake triggers:
 - HTTP API call (manual or scheduled pre-warm)
-- Inbound UDP packet on instance's port → handled by **per-instance lazytainer sidecar (decided)**
+- Inbound UDP packet on instance's port → handled by the **per-instance UDP wake-proxy sidecar (`acc-wake-proxy`)**; the original lazytainer-based design has been superseded (`docs/design-instance-bridge-wake-proxy.md`).
 
 ### UDP wake-proxy sidecar integration
 

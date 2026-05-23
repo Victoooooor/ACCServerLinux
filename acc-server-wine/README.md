@@ -2,8 +2,10 @@
 
 Per-instance container image for running the **Assetto Corsa Competizione
 dedicated server** (`accServer.exe`, Windows-only) on Linux, headless, via
-**Wine64 + Xvfb**. One container per ACC instance; pause/wake handled by a
-paired lazytainer sidecar.
+**Wine64 + Xvfb**. One container per ACC instance; pause/wake handled by
+the paired **`acc-wake-proxy`** UDP sidecar on the `acc-instances`
+Docker bridge (see [`../udp-wake-proxy/`](../udp-wake-proxy/) and
+[`../docs/architecture.md`](../docs/architecture.md)).
 
 This image is intentionally **stateless** — the binary, the configuration
 files, and the Wine prefix all live on volumes mounted at run time. Nothing
@@ -22,7 +24,7 @@ that:
 - Persists its Wine prefix across container restarts so cold-start delay
   (~15–30 s for `wineboot --init`) is paid only once per instance.
 - Cleans up cleanly under `docker pause` / `docker stop` so the
-  lazytainer sleep/wake cycle works.
+  wake-proxy sleep/wake cycle works.
 
 `tini` runs as PID 1 (`-g` forwards signals to the whole process group) so
 Xvfb, `wineserver`, and `accServer.exe` all receive SIGTERM properly.
@@ -46,13 +48,23 @@ custom apt invocation pattern.
 The controller will normally do this for you, but a manual smoke test:
 
 ```sh
+docker network create acc-instances 2>/dev/null || true
 docker run --rm \
-  --network host \
+  --network acc-instances \
   -v /srv/acc/binary:/opt/server/binary:ro \
   -v acc-cfg-test:/opt/server/cfg \
   -v acc-wine-test:/home/acc/.wine \
   acc-server-wine:dev
 ```
+
+(In production the controller spawns the container with
+`networkMode=acc-instances` and the paired `acc-wake-proxy` sidecar
+owns the host-port publish. With the lobby-keepalive feature on, the
+controller instead joins the netholder pause container's netns —
+`networkMode=container:netholder-<id>` — so an `iptables` OUTPUT DNAT
+rule installed by a one-shot init container can intercept the Kunos
+lobby TCP. See [`../acc-iptables-init/README.md`](../acc-iptables-init/README.md)
+and [`../docs/server-roundtrips.md`](../docs/server-roundtrips.md).)
 
 Volume conventions (match what the controller expects):
 
@@ -117,8 +129,21 @@ and the entrypoint would bail with code 3.
 - **`mscoree` and `mshtml` are stubbed via `WINEDLLOVERRIDES`** so
   wineboot doesn't pop the Mono/Gecko install prompts on cold start in a
   headless container.
-- **Network model:** designed for `--network=host` (see architecture
-  doc). UDP latency matters for racing sims; NAT is avoided.
+- **Network model:** runs on the `acc-instances` Docker bridge (NOT
+  host-net). The `udp-wake-proxy` sidecar owns the host port publish
+  and NATs UDP to this container. `userland-proxy:false` in
+  `/etc/docker/daemon.json` keeps published-port latency at kernel-DNAT
+  speed — measured equivalent to the old host-net path. See
+  [`../docs/design-instance-bridge-wake-proxy.md`](../docs/design-instance-bridge-wake-proxy.md)
+  for the rationale.
+- **Lobby-keepalive overlay (optional, opt-in):** when
+  `CONTROLLER_LOBBY_KEEPALIVE_ENABLED=true`, the controller joins this
+  container into a long-lived `netholder-<id>` pause container's netns
+  (`networkMode=container:netholder-<id>`). A one-shot init container
+  with `CAP_NET_ADMIN` installs an `iptables` OUTPUT DNAT rule there
+  redirecting `131.153.158.178:909` into the wake-proxy's Kunos relay,
+  so a paused server can keep its lobby listing by replaying ACC's
+  static heartbeat. This container keeps `cap_drop ALL` throughout.
 
 ## Files
 
